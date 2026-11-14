@@ -64,6 +64,20 @@ int main() {
   if(use_id==0){ er_kill_process(); std::printf("FAIL: acquire use failed\n"); return 1; }
   send_msg(sock, MessageType::RELEASE_USE, 0, 0, {{"use_id",std::to_string(use_id)}}); recv_msg(sock, mr);
 
+  // A drain fences admission, not completion: a use admitted before the drain
+  // is released, leaving the drain waiting only for the backend cleanup.
+  send_msg(sock, MessageType::ACQUIRE_USE, 0, 0, {{"readiness_gen",std::to_string(rgen)},{"execution_id","2"},{"workload_id","2"},{"caller","integration"}});
+  recv_msg(sock, mr); std::uint64_t held=u(parse_payload(mr.payload),"use_id",0);
+  if(held==0){ er_kill_process(); std::printf("FAIL: acquire before drain failed\n"); return 1; }
+  send_msg(sock, MessageType::DRAIN, 0, 0, {}); recv_msg(sock, mr);
+  if (mr.type == MessageType::ERROR) { er_kill_process(); std::printf("FAIL: drain request rejected\n"); return 1; }
+  send_msg(sock, MessageType::RELEASE_USE, 0, 0, {{"use_id",std::to_string(held)}}); recv_msg(sock, mr);
+  if (mr.type == MessageType::ERROR) { er_kill_process(); std::printf("FAIL: release of a use admitted before the drain rejected\n"); return 1; }
+  send_msg(sock, MessageType::QUERY_DRAIN, 0, 0, {}); recv_msg(sock, mr);
+  { auto qd = parse_payload(mr.payload);
+    std::printf("integration: drain phase=%s active=%s\n", get(qd,"drain_phase","?").c_str(), get(qd,"total_active_use","?").c_str());
+    if (get(qd,"total_active_use","?") != "0" || get(qd,"drain_phase","?") != "BACKEND_CLEANUP_PENDING") { er_kill_process(); std::printf("FAIL: drain did not settle after the release\n"); return 1; } }
+
   // Re-register A under same boot -> duplicate rejected.
   send_msg(sock, MessageType::REGISTER, 0, 0, {{"worker_id","1"},{"worker_boot","1"},{"source_id","1"},{"source_boot","1"},{"pid","100"},{"label","A"}});
   recv_msg(sock, mr);

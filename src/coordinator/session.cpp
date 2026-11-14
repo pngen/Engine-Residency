@@ -485,7 +485,7 @@ void run_session(SessionShared& shared, net::TcpSocket sock) {
       }
       case MessageType::PUBLISH_COMPONENT: {
         try {
-          EngineIncarnationId target = shared.session_inc[sid];
+          EngineIncarnationId target = inc_id;  // this session's registered incarnation
           if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
           if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
           ComponentEvidence ev;
@@ -583,7 +583,9 @@ void run_session(SessionShared& shared, net::TcpSocket sock) {
         try {
           EngineIncarnationId target = inc_id;
           if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
+          // A drain fences admission, not completion: a use admitted before the
+          // drain is still released. Fenced (stale) incarnations stay rejected.
+          if (shared.runtime.incarnation_is_fenced(target)) throw_error(ErrorCode::FencedWorker, "fenced incarnation");
           ServingUseToken tok;
           tok.use_id = ServingUseId((std::uint64_t)u(f,"use_id",0));
           tok.incarnation_id = target; tok.incarnation_generation = EngineIncarnationGeneration(1);

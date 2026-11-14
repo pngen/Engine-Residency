@@ -17,6 +17,7 @@ er_add_test(er_test_core test_core.cpp)
 er_add_test(er_test_property test_property.cpp)
 er_add_test(er_test_concurrency test_concurrency.cpp)
 er_add_test(er_test_adversarial test_adversarial.cpp)
+er_add_test(er_test_regression test_regression.cpp)
 
 if(ER_BUILD_TRANSPORT)
   add_executable(er_test_integration test_integration.cpp spawn.cpp)

@@ -60,6 +60,23 @@ class EngineResidencyImpl {
   EngineIncarnation* find_inc(EngineIncarnationId id) {
     auto it = incarnations.find(id); return it == incarnations.end() ? nullptr : &it->second;
   }
+
+  // A fenced, lost, failed or retired incarnation never regains serving authority.
+  bool is_dead(const EngineIncarnation& inc) const {
+    auto fi = fenced.find(inc.worker_id);
+    return (fi != fenced.end() && fi->second.count(inc.worker_boot)) ||
+           inc.state.health == HealthState::FENCED || inc.state.registration == RegistrationState::FENCED ||
+           inc.state.lifecycle == ProcessLifecycle::LOST || inc.state.lifecycle == ProcessLifecycle::FAILED ||
+           inc.state.lifecycle == ProcessLifecycle::RETIRED;
+  }
+
+  // The attempt must be its incarnation's active attempt; a completed, cancelled,
+  // rolled-back or superseded attempt is stale.
+  std::unordered_map<EngineIncarnationId, PreparationAttemptId>::iterator require_active(const PreparationAttempt& a) {
+    auto act = active_attempt.find(a.incarnation_id);
+    if (act == active_attempt.end() || act->second != a.attempt_id) throw_error(ErrorCode::InvalidState, "attempt is not active");
+    return act;
+  }
 };
 
 // ---- EngineResidency facade ------------------------------------------------
@@ -180,6 +197,7 @@ void EngineResidency::mark_running(EngineIncarnationId inc_id) {
   std::unique_lock lk(impl_->mtx);
   EngineIncarnation* inc = impl_->find_inc(inc_id);
   if (inc == nullptr) throw_error(ErrorCode::UnknownIncarnation, "unknown incarnation");
+  if (impl_->is_dead(*inc)) throw_error(ErrorCode::FencedWorker, "fenced or retired incarnation");
   inc->state.lifecycle = ProcessLifecycle::RUNNING;
   inc->state.health = HealthState::HEALTHY;
   inc->last_activity_ns = impl_->clock.now_ns();
@@ -189,6 +207,7 @@ void EngineResidency::revalidate(EngineIncarnationId inc_id) {
   std::unique_lock lk(impl_->mtx);
   EngineIncarnation* inc = impl_->find_inc(inc_id);
   if (inc == nullptr) throw_error(ErrorCode::UnknownIncarnation, "unknown incarnation");
+  if (impl_->is_dead(*inc)) throw_error(ErrorCode::FencedWorker, "fenced or retired incarnation");
   inc->state.recovery = RecoveryState::NOMINAL;
   inc->state.preparation = PreparationState::PREPARED;
   inc->is_current = true;
@@ -208,6 +227,16 @@ void EngineResidency::fence_worker(WorkerId w, WorkerBootId b, const std::string
       kv.second.state.registration = RegistrationState::FENCED;
       kv.second.is_current = false;
     }
+  }
+  // Uses admitted on the fenced boot can no longer be released by it (its
+  // traffic is stale): close them so they leave the active-use count.
+  for (auto& kv : impl_->active_uses) {
+    ActiveUse& au = kv.second;
+    if (au.released) continue;
+    const EngineIncarnation* owner = impl_->find_incc(au.incarnation_id);
+    if (owner == nullptr || owner->worker_id != w || owner->worker_boot != b) continue;
+    au.released = true; au.outcome = WorkOutcome::FAILED; au.released_at_ns = impl_->clock.now_ns(); au.detail = "worker fenced";
+    if (impl_->active_use_count > 0) --impl_->active_use_count;
   }
 }
 
@@ -343,6 +372,7 @@ PreparationAttempt EngineResidency::step_preparation(PreparationAttemptId attemp
   if (it == impl_->attempts.end()) throw_error(ErrorCode::UnknownAttempt, "unknown attempt");
   PreparationAttempt& a = it->second;
   if (a.cancelled) throw_error(ErrorCode::AttemptCancelled, "attempt cancelled");
+  impl_->require_active(a);
   if (a.epoch != impl_->authority.epoch) throw_error(ErrorCode::StaleEpoch, "attempt epoch stale");
   auto pit = impl_->plans.find(a.plan_id);
   if (pit == impl_->plans.end()) throw_error(ErrorCode::UnknownAttempt, "unknown plan");
@@ -361,6 +391,7 @@ PreparationAttempt EngineResidency::complete_preparation(PreparationAttemptId at
   if (it == impl_->attempts.end()) throw_error(ErrorCode::UnknownAttempt, "unknown attempt");
   PreparationAttempt& a = it->second;
   if (a.cancelled) throw_error(ErrorCode::AttemptCancelled, "attempt cancelled");
+  auto act = impl_->require_active(a);
   if (a.epoch != impl_->authority.epoch) throw_error(ErrorCode::StaleEpoch, "attempt epoch stale");
   if (a.authority != impl_->authority.authority) throw_error(ErrorCode::StaleAuthority, "attempt authority stale");
   EngineIncarnation* inc = impl_->find_inc(a.incarnation_id);
@@ -381,7 +412,8 @@ PreparationAttempt EngineResidency::complete_preparation(PreparationAttemptId at
     a.state = PreparationState::FAILED; a.failure_stage = "readiness not achieved";
     inc->state.preparation = PreparationState::FAILED;
   }
-  impl_->active_attempt.erase(a.incarnation_id);
+  impl_->active_attempt.erase(act);
+  impl_->plans.erase(a.plan_id);
   return a;
 }
 
@@ -391,8 +423,10 @@ void EngineResidency::cancel_preparation(PreparationAttemptId attempt_id, const 
   if (it == impl_->attempts.end()) throw_error(ErrorCode::UnknownAttempt, "unknown attempt");
   PreparationAttempt& a = it->second;
   if (a.published_ready) throw_error(ErrorCode::InvalidState, "cannot cancel committed attempt");
+  auto act = impl_->require_active(a);
   a.cancelled = true; a.state = PreparationState::FAILED;
-  impl_->active_attempt.erase(a.incarnation_id);
+  impl_->active_attempt.erase(act);
+  impl_->plans.erase(a.plan_id);
 }
 
 void EngineResidency::rollback_preparation(PreparationAttemptId attempt_id, const std::string& /*reason*/) {
@@ -400,8 +434,10 @@ void EngineResidency::rollback_preparation(PreparationAttemptId attempt_id, cons
   auto it = impl_->attempts.find(attempt_id);
   if (it == impl_->attempts.end()) throw_error(ErrorCode::UnknownAttempt, "unknown attempt");
   PreparationAttempt& a = it->second;
+  auto act = impl_->require_active(a);
   a.state = PreparationState::FAILED; a.failure_stage = "rolled back";
-  impl_->active_attempt.erase(a.incarnation_id);
+  impl_->active_attempt.erase(act);
+  impl_->plans.erase(a.plan_id);
 }
 
 // ---- Standby ---------------------------------------------------------------
@@ -624,8 +660,28 @@ ReplacementPlan EngineResidency::commit_cutover(ReplacementId rid) {
   if (it == impl_->replacement_plans.end()) throw_error(ErrorCode::NotFound, "replacement not found");
   ReplacementPlan& p = it->second;
   if (p.phase != ReplacementPlan::Phase::PREPARING) throw_error(ErrorCode::InvalidState, "not in preparing phase");
+  // The cutover is authorized only under the epoch and authority the plan was
+  // begun with.
+  if (p.epoch != impl_->authority.epoch) throw_error(ErrorCode::StaleEpoch, "replacement epoch stale");
+  if (p.authority != impl_->authority.authority) throw_error(ErrorCode::StaleAuthority, "replacement authority stale");
   EngineIncarnation* cand = impl_->find_inc(p.candidate_incarnation);
   if (cand == nullptr || cand->state.lifecycle != ProcessLifecycle::RUNNING) throw_error(ErrorCode::StaleIncarnation, "candidate not running");
+  // Make-before-break: the old incarnation is fenced only for a live candidate
+  // that has revalidated and satisfies one of its engine's readiness profiles.
+  if (impl_->is_dead(*cand)) throw_error(ErrorCode::FencedWorker, "candidate fenced");
+  if (cand->state.recovery != RecoveryState::NOMINAL) throw_error(ErrorCode::InvalidState, "candidate requires revalidation");
+  {
+    static const std::vector<ComponentEvidence> kNone;
+    auto ev = impl_->evidence.find(cand->incarnation_id);
+    const std::vector<ComponentEvidence>& cev = ev == impl_->evidence.end() ? kNone : ev->second;
+    bool ready = false;
+    for (const auto& pk : impl_->profiles) {
+      if (pk.second.engine_id != cand->engine_id) continue;
+      ReadinessResult r = detail::evaluate_readiness(impl_->engines.at(cand->engine_id), pk.second, *cand, cev, impl_->clock.now_ns());
+      if (r.outcome == ReadinessOutcome::READY || r.outcome == ReadinessOutcome::DEGRADED) { ready = true; break; }
+    }
+    if (!ready) throw_error(ErrorCode::InvalidState, "candidate is not ready to serve");
+  }
   EngineIncarnation* oldi = impl_->find_inc(p.old_incarnation);
   // Make-before-break: old retains authority until cutover; fence its admission now.
   if (oldi != nullptr) {
@@ -646,6 +702,13 @@ ReplacementPlan EngineResidency::retire_old(ReplacementId rid) {
   auto it = impl_->replacement_plans.find(rid);
   if (it == impl_->replacement_plans.end()) throw_error(ErrorCode::NotFound, "replacement not found");
   ReplacementPlan& p = it->second;
+  // Break after make: the old incarnation retires only after the cutover moved
+  // authority to the candidate and its admitted work has drained.
+  if (p.phase != ReplacementPlan::Phase::CUTOVER) throw_error(ErrorCode::InvalidState, "retire requires a committed cutover");
+  for (const auto& kv : impl_->active_uses) {
+    if (kv.second.incarnation_id == p.old_incarnation && !kv.second.released)
+      throw_error(ErrorCode::InvalidState, "old incarnation has admitted use outstanding");
+  }
   EngineIncarnation* oldi = impl_->find_inc(p.old_incarnation);
   if (oldi != nullptr) {
     oldi->state.lifecycle = ProcessLifecycle::RETIRED;
