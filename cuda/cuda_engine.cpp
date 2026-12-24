@@ -4,6 +4,7 @@
 #include "engine_residency/clock.hpp"
 #include "cuda_kernels.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -39,12 +40,13 @@ class CudaReferenceBackend final : public ReferenceBackend {
       throw DomainError(ErrorCode::BackendMissing, "device ordinal out of range");
     }
     cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, (int)ordinal);
-    cudaSetDevice((int)ordinal);
+    std::size_t freeb = 0, total = 0;
+    if (cudaGetDeviceProperties(&prop, (int)ordinal) != cudaSuccess || cudaSetDevice((int)ordinal) != cudaSuccess ||
+        cudaMemGetInfo(&freeb, &total) != cudaSuccess) {
+      throw DomainError(ErrorCode::BackendError, "device cannot be examined");
+    }
     d.device_name = prop.name;
     d.compute_capability = std::to_string(prop.major) + "." + std::to_string(prop.minor);
-    std::size_t freeb = 0, total = 0;
-    cudaMemGetInfo(&freeb, &total);
     d.device_mem_total = (Bytes)total;
     d.device_mem_free = (Bytes)freeb;
     d.device_mem_base = (Bytes)(total - freeb);
@@ -56,35 +58,41 @@ class CudaReferenceBackend final : public ReferenceBackend {
   bool prepare(Bytes model_bytes, Bytes workspace_bytes, std::uint64_t kv_entries) override {
     release_alloc();
     model_bytes_ = model_bytes; workspace_bytes_ = workspace_bytes; kv_entries_ = kv_entries;
-    if (cudaMalloc((void**)&d_model_, model_bytes_) != cudaSuccess) return false;
-    if (workspace_bytes_ && cudaMalloc((void**)&d_workspace_, workspace_bytes_) != cudaSuccess) return false;
-    if (cudaMalloc((void**)&d_kv_, kv_entries_ * sizeof(float)) != cudaSuccess) return false;
-    if (cudaMalloc((void**)&d_seed_, sizeof(unsigned int)) != cudaSuccess) return false;
-    if (cudaMallocHost((void**)&h_staging_, staging_bytes()) != cudaSuccess) return false;
+    // The computation reads from the model buffer and writes to the workspace.
+    if (model_bytes_ < sizeof(float) || workspace_bytes_ < sizeof(float) || kv_entries_ == 0) return false;
+    if (cudaMalloc((void**)&d_model_, model_bytes_) != cudaSuccess || cudaMalloc((void**)&d_workspace_, workspace_bytes_) != cudaSuccess ||
+        cudaMalloc((void**)&d_kv_, kv_entries_ * sizeof(float)) != cudaSuccess || cudaMalloc((void**)&d_seed_, sizeof(unsigned int)) != cudaSuccess ||
+        cudaMallocHost((void**)&h_staging_, staging_bytes()) != cudaSuccess || cudaMemset(d_model_, 0, model_bytes_) != cudaSuccess) {
+      release_alloc();
+      return false;
+    }
     prepared_ = true;
     return true;
   }
 
   bool bind_kernel(const std::string& kernel_key) override {
-    kernel_key_ = kernel_key; kernel_bound_ = !kernel_key.empty();
+    kernel_key_ = kernel_key; kernel_bound_ = prepared_ && kernel_key == "er-reference-kernel";  // the only one there is
     return kernel_bound_;
   }
 
   bool instantiate_graph(bool required) override {
-    if (!prepared_) return false;
+    if (!prepared_ || !kernel_bound_) return false;
     graph_required_ = required;
     destroy_graph();
-    cudaStream_t s = nullptr;
-    cudaStreamCreate(&s);
     unsigned int seedv = 42;
-    cudaMemcpy(d_seed_, &seedv, sizeof(seedv), cudaMemcpyHostToDevice);
-    cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
-    int n = (int)staging_floats();
+    cudaStream_t s = nullptr;
+    if (cudaMemcpy(d_seed_, &seedv, sizeof(seedv), cudaMemcpyHostToDevice) != cudaSuccess || cudaStreamCreate(&s) != cudaSuccess) return false;
+    // The graph works on as many elements as every buffer holds.
+    int n = (int)capacity_floats();
     int threads = 256; int blocks = (n + threads - 1) / threads;
-    er_launch_reference_kernel(d_model_, d_workspace_, n, d_seed_, blocks, threads, s);
-    cudaStreamEndCapture(s, &graph_);
-    cudaStreamDestroy(s);
-    if (cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0) != cudaSuccess) return false;
+    bool ok = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) {
+      const bool launched = er_launch_reference_kernel(d_model_, d_workspace_, n, d_seed_, blocks, threads, s) == cudaSuccess;
+      ok = cudaStreamEndCapture(s, &graph_) == cudaSuccess && launched;
+    }
+    ok = cudaStreamDestroy(s) == cudaSuccess && ok;
+    ok = ok && cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0) == cudaSuccess;
+    if (!ok) { destroy_graph(); return false; }
     graph_ready_ = true;
     return true;
   }
@@ -115,13 +123,17 @@ class CudaReferenceBackend final : public ReferenceBackend {
  private:
   std::size_t staging_floats() const { return 1u << 16; }
   std::size_t staging_bytes() const { return staging_floats() * sizeof(float); }
+  std::size_t capacity_floats() const {
+    return std::min({staging_floats(), (std::size_t)(model_bytes_ / sizeof(float)), (std::size_t)(workspace_bytes_ / sizeof(float))});
+  }
 
   ComputeResult run(const ComputeInput& in) {
     ComputeResult res;
     std::size_t n = in.input.size();
     if (n == 0) { res.ok = false; res.detail = "empty input"; return res; }
-    if (n > staging_floats()) { res.ok = false; res.detail = "input too large for reference staging"; return res; }
-    if (!prepared_) { res.ok = false; res.detail = "not prepared"; return res; }
+    if (!prepared_ || !kernel_bound_) { res.ok = false; res.detail = "not prepared"; return res; }
+    if (n > capacity_floats()) { res.ok = false; res.detail = "input too large for the prepared buffers"; return res; }
+    const auto start = std::chrono::steady_clock::now();
 
     // H2D to pinned host staging, then to device.
     std::memcpy(h_staging_, in.input.data(), n * sizeof(float));
@@ -141,16 +153,15 @@ class CudaReferenceBackend final : public ReferenceBackend {
       }
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { res.ok = false; res.detail = "sync failed"; return res; }
-    std::uint64_t t0 = std::chrono::steady_clock::now().time_since_epoch().count();
     if (cudaMemcpy(h_staging_, d_workspace_, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
       res.ok = false; res.detail = "D2H failed"; return res;
     }
-    std::uint64_t t1 = std::chrono::steady_clock::now().time_since_epoch().count();
     res.output.assign(h_staging_, h_staging_ + n);
     res.seed = in.seed;
     res.ok = true;
     res.detail = graph_ready_ ? "cuda-graph" : "cuda-kernel";
-    res.elapsed_ns = (DurationNs)(t1 - t0);
+    // The whole execution: both copies and the computation.
+    res.elapsed_ns = (DurationNs)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     res.bytes_moved = (Bytes)n * sizeof(float) * 2;
     (void)blocks; (void)threads;
     return res;

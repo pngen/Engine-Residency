@@ -12,9 +12,9 @@
 namespace engine_residency {
 namespace net {
 
-static bool g_winsock = false;
-bool init() { if (g_winsock) return true; WSADATA d; if (WSAStartup(MAKEWORD(2,2), &d) != 0) return false; g_winsock = true; return true; }
-void shutdown() { if (g_winsock) { WSACleanup(); g_winsock = false; } }
+// Winsock counts its users: every init() that succeeds has its shutdown().
+bool init() { WSADATA d; return WSAStartup(MAKEWORD(2,2), &d) == 0; }
+void shutdown() { WSACleanup(); }
 
 namespace { SOCKET as_socket(void* p) { return (SOCKET)(std::uintptr_t)p; } }
 
@@ -22,6 +22,11 @@ TcpSocket::~TcpSocket() { close(); }
 TcpSocket::TcpSocket(TcpSocket&& o) noexcept { sock_ = o.sock_; rxbuf_ = std::move(o.rxbuf_); o.sock_ = nullptr; }
 TcpSocket& TcpSocket::operator=(TcpSocket&& o) noexcept { if (this != &o) { close(); sock_ = o.sock_; rxbuf_ = std::move(o.rxbuf_); o.sock_ = nullptr; } return *this; }
 void TcpSocket::close() { if (sock_) { closesocket(as_socket(sock_)); sock_ = nullptr; } rxbuf_.clear(); }
+void TcpSocket::interrupt() {
+  if (!sock_) return;
+  ::shutdown(as_socket(sock_), SD_BOTH);
+  ::CancelIoEx(reinterpret_cast<HANDLE>(as_socket(sock_)), nullptr);
+}
 bool TcpSocket::is_open() const { return sock_ != nullptr; }
 bool TcpSocket::flush() { return true; }
 
@@ -32,7 +37,7 @@ bool TcpSocket::connect(const std::string& host, std::uint16_t port) {
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  ::inet_pton(AF_INET, (host == "localhost") ? "127.0.0.1" : host.c_str(), &addr.sin_addr);
+  if (::inet_pton(AF_INET, (host == "localhost") ? "127.0.0.1" : host.c_str(), &addr.sin_addr) != 1) { closesocket(s); return false; }
   if (::connect(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) { closesocket(s); return false; }
   sock_ = (void*)(std::uintptr_t)s;
   return true;
@@ -60,7 +65,13 @@ bool TcpSocket::recv_exact(char* data, std::size_t len) {
   return true;
 }
 
-bool TcpSocket::send_frame(const ProtocolMessage& m) { std::string frame; encode_frame(m, frame); return send(frame.data(), frame.size()); }
+bool TcpSocket::send_frame(const ProtocolMessage& m) {
+  if (m.payload.size() > kProtoMaxPayload) return false;  // no receiver accepts it
+  std::string frame;
+  encode_frame(m, frame);
+  std::lock_guard<std::mutex> one(write_mtx_);
+  return send(frame.data(), frame.size());
+}
 
 bool TcpSocket::recv_frame(ProtocolMessage& m) {
   if (!sock_) return false;
@@ -83,11 +94,13 @@ bool TcpListener::listen(std::uint16_t port) {
   if (sock_) close();
   SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
   if (s == INVALID_SOCKET) return false;
-  BOOL opt = TRUE; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+  BOOL opt = TRUE; setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&opt, sizeof(opt));
   sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(port); ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
   if (::bind(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) { closesocket(s); return false; }
   if (::listen(s, 16) == SOCKET_ERROR) { closesocket(s); return false; }
-  sock_ = (void*)(std::uintptr_t)s; port_ = port;
+  int len = sizeof(addr);
+  if (::getsockname(s, (sockaddr*)&addr, &len) == SOCKET_ERROR) { closesocket(s); return false; }
+  sock_ = (void*)(std::uintptr_t)s; port_ = ntohs(addr.sin_port);
   return true;
 }
 bool TcpListener::accept(TcpSocket& out) {

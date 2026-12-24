@@ -1,3 +1,4 @@
+#include "arguments.hpp"
 #include "engine_residency/net.hpp"
 #include "engine_residency/protocol.hpp"
 
@@ -13,7 +14,7 @@ using engine_residency::detail::get;
 
 int main(int argc, char** argv) {
   std::string host = "127.0.0.1"; std::uint16_t port = 27200;
-  if (argc > 1) port = (std::uint16_t)std::atoi(argv[1]);
+  if (argc > 2 || (argc == 2 && (!parseNumber(argv[1], port) || port == 0))) { std::printf("usage: er_controller [port]\n"); return 2; }
   if (!net::init()) return 1;
   net::TcpSocket sock;
   if (!sock.connect(host, port)) { std::printf("controller connect failed\n"); return 1; }
@@ -23,6 +24,7 @@ int main(int argc, char** argv) {
   std::printf("controller connected epoch=%s authority=%s\n",
               get(parse_payload(mr.payload), "epoch", "").c_str(),
               get(parse_payload(mr.payload), "authority", "").c_str());
+  const bool greeted = mr.type != MessageType::ERROR;
   net::shutdown();
-  return 0;
+  return greeted ? 0 : 1;
 }

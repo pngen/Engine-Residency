@@ -10,7 +10,7 @@
 
 int main(int argc, char** argv) {
   std::printf("Engine Residency %s\n", ENGINE_RESIDENCY_VERSION_STRING);
-  if (argc >= 3 && std::string(argv[1]) == "inspect") {
+  if (argc == 3 && std::string(argv[1]) == "inspect") {
     std::ifstream in(argv[2], std::ios::binary);
     if (!in) { std::printf("cannot open %s\n", argv[2]); return 1; }
     std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -39,5 +39,5 @@ int main(int argc, char** argv) {
     return 0;
   }
   std::printf("usage: er_cli inspect <state-file>\n");
-  return 0;
+  return argc == 1 ? 0 : 2;
 }

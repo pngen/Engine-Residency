@@ -11,19 +11,18 @@ const ComponentEvidence* best_evidence(
     DurationNs now_ns,
     ComponentCategory category,
     const std::string& subject,
-    const std::string& evidence_namespace) {
+    const std::string& evidence_namespace,
+    ReadinessProfileId profile) {
   (void)now_ns;
   const ComponentEvidence* best = nullptr;
   for (const auto& e : evidence) {
     if (e.category != category) continue;
     if (!subject.empty() && e.subject != subject) continue;
     if (!evidence_namespace.empty() && e.namespace_ != evidence_namespace) continue;
-    if (best == nullptr || e.evidence_generation > best->evidence_generation) {
-      best = &e;
-    } else if (best != nullptr && e.evidence_generation == best->evidence_generation &&
-               e.observed_at_ns > best->observed_at_ns) {
-      best = &e;
-    }
+    // What was verified for one profile proves nothing for another.
+    if (e.profile_id.is_valid() && e.profile_id != profile) continue;
+    // Ids are issued in the order of publication.
+    if (best == nullptr || best->evidence_id < e.evidence_id) best = &e;
   }
   return best;
 }
@@ -71,7 +70,36 @@ ReadinessResult evaluate_readiness(const EngineDefinition& engine,
   bool has_incompatible = false;
   bool fallback_used = false;
 
-  for (const auto& req : profile.requirements) {
+  // The flags of the profile are requirements too, listed or not.
+  std::vector<ProfileRequirement> requirements = profile.requirements;
+  const auto listed = [&](ComponentCategory c) {
+    return std::any_of(requirements.begin(), requirements.end(), [c](const ProfileRequirement& r) { return r.category == c; });
+  };
+  if (profile.graph_required && !listed(ComponentCategory::GRAPH)) {
+    ProfileRequirement r; r.category = ComponentCategory::GRAPH; r.generation_family = GenerationFamily::GRAPH; r.description = "graph required by the profile";
+    requirements.push_back(r);
+  }
+  if (profile.warmup_required && !listed(ComponentCategory::WARMUP)) {
+    ProfileRequirement r; r.category = ComponentCategory::WARMUP; r.description = "warmup required by the profile";
+    requirements.push_back(r);
+  }
+  if ((profile.engine_generation.is_valid() && profile.engine_generation != engine.engine_generation) ||
+      (profile.device_specific && profile.device_ordinal != inc.device_ordinal)) {
+    has_incompatible = true;
+    result.incompatible.push_back(profile.device_specific && profile.device_ordinal != inc.device_ordinal ? "device ordinal" : "engine generation");
+  }
+  // Capacity that is known must be enough; evidence without a size states none.
+  const auto too_small = [&](const ComponentEvidence& e) {
+    if (e.size_bytes == 0) return false;
+    switch (e.category) {
+      case ComponentCategory::KV_CAPACITY: return e.size_bytes < profile.kv_capacity_entries;
+      case ComponentCategory::MODEL: return e.size_bytes < profile.model_bytes;
+      case ComponentCategory::WORKSPACE: return e.size_bytes < profile.workspace_bytes;
+      default: return false;
+    }
+  };
+
+  for (const auto& req : requirements) {
     RequirementOutcome o;
     o.category = req.category;
     o.subject = req.subject.empty() ? std::string(to_string(req.category)) : req.subject;
@@ -91,7 +119,7 @@ ReadinessResult evaluate_readiness(const EngineDefinition& engine,
       continue;
     }
 
-    const ComponentEvidence* e = best_evidence(evidence, now_ns, req.category, req.subject, "");
+    const ComponentEvidence* e = best_evidence(evidence, now_ns, req.category, req.subject, "", profile.profile_id);
     if (e == nullptr) {
       o.reason = "missing evidence for required component";
       if (req.kind != RequirementKind::OPTIONAL) {
@@ -125,12 +153,21 @@ ReadinessResult evaluate_readiness(const EngineDefinition& engine,
       continue;
     }
 
+    if (too_small(*e)) {
+      o.missing = req.kind != RequirementKind::OPTIONAL;
+      o.satisfied = !o.missing;
+      o.reason = "capacity below what the profile needs";
+      if (o.missing) { has_required_missing = true; result.missing.push_back(o.subject); }
+      result.requirement_outcomes.push_back(std::move(o));
+      continue;
+    }
+
     // Compatibility cross-check.
     if (req.compatibility.is_valid() && req.compatibility != e->compatibility) {
-      o.incompatible = true;
       o.reason = "compatibility mismatch";
-      has_incompatible = true;
-      result.incompatible.push_back(o.subject);
+      // An optional component that does not fit is as good as absent.
+      o.satisfied = req.kind == RequirementKind::OPTIONAL;
+      if (!o.satisfied) { o.incompatible = true; has_incompatible = true; result.incompatible.push_back(o.subject); }
       result.requirement_outcomes.push_back(std::move(o));
       continue;
     }
@@ -144,17 +181,18 @@ ReadinessResult evaluate_readiness(const EngineDefinition& engine,
       case GenerationFamily::KV_CAPACITY: gen_mismatch = !e->kv_capacity_generation.is_valid(); break;
       case GenerationFamily::KERNEL: gen_mismatch = e->kernel_generation != engine.kernel_generation; break;
       case GenerationFamily::GRAPH: gen_mismatch = e->graph_generation != engine.graph_generation; break;
-      case GenerationFamily::ALLOCATION: gen_mismatch = false; break;
-      case GenerationFamily::RESOURCE_CLAIM: gen_mismatch = false; break;
+      case GenerationFamily::KV_STATE: gen_mismatch = !e->kv_state_generation.is_valid(); break;
+      case GenerationFamily::ALLOCATION: gen_mismatch = !e->allocation_generation.is_valid(); break;
+      case GenerationFamily::RESOURCE_CLAIM: gen_mismatch = e->resource_claim_generation != engine.resource_claim_generation; break;
       case GenerationFamily::DEPENDENCY: gen_mismatch = e->dependency_generation != engine.dependency_generation; break;
       case GenerationFamily::COMPATIBILITY: gen_mismatch = req.compatibility.is_valid() && req.compatibility != e->compatibility; break;
       case GenerationFamily::NONE: gen_mismatch = false; break;
     }
     if (req.generation_family != GenerationFamily::NONE && gen_mismatch) {
-      o.incompatible = true;
       o.reason = "generation mismatch with engine definition";
-      has_incompatible = true;
-      result.incompatible.push_back(o.subject);
+      // An optional component that does not fit is as good as absent.
+      o.satisfied = req.kind == RequirementKind::OPTIONAL;
+      if (!o.satisfied) { o.incompatible = true; has_incompatible = true; result.incompatible.push_back(o.subject); }
       result.requirement_outcomes.push_back(std::move(o));
       continue;
     }
@@ -183,8 +221,8 @@ ReadinessResult evaluate_readiness(const EngineDefinition& engine,
 
   // Headroom from KV capacity evidence.
   {
-    const ComponentEvidence* kv = best_evidence(evidence, now_ns, ComponentCategory::KV_CAPACITY, "", "");
-    if (kv != nullptr) {
+    const ComponentEvidence* kv = best_evidence(evidence, now_ns, ComponentCategory::KV_CAPACITY, "", "", profile.profile_id);
+    if (kv != nullptr && state_satisfies(kv->state, ComponentState::BOUND)) {
       result.headroom_kv_entries = kv->size_bytes;  // reinterpret as capacity entries (see note).
     }
   }

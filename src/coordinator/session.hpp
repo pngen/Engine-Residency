@@ -4,141 +4,135 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
-#include <future>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
-#include <utility>
+#include <thread>
+#include <vector>
 
 #include "engine_residency/net.hpp"
 #include "engine_residency/runtime.hpp"
 
 namespace engine_residency {
 
-struct SessionShared;
-
-// Result of routing a controller command to a worker.
-struct CommandReply {
-  bool ok{false};
-  bool timed_out{false};
-  std::string detail;
-  std::map<std::string, std::string> fields;  // correlated result payload fields.
-};
-
-// A routed command queued to a worker. `promise` carries the correlated reply
-// back to the controller thread that issued the command.
-struct WorkerCommand {
-  MessageType type{MessageType::EXECUTE};
-  std::uint64_t command_id{0};
-  std::uint32_t epoch{0};
-  std::uint32_t authority{0};
-  std::map<std::string, std::string> params;
-  std::promise<CommandReply> promise;
-};
+using Fields = std::map<std::string, std::string>;
 
 // ---------------------------------------------------------------------------
-// WorkerRouter
+// WorkerLink
 //
-// Once a worker has completed setup and signalled COMMAND_READY, its session
-// thread adopts the worker socket and runs the router dispatcher loop, which is
-// the single reader/writer of that socket. Commands are processed strictly in
-// order (one socket, one in-flight command), so a queued DRAIN is only sent to
-// the worker after any in-flight EXECUTE has fully completed AND its serving use
-// has been released. This guarantees the backend buffers/graph remain valid for
-// the lifetime of an admitted use, and that physical cleanup never precedes use
-// closure.
+// The connection of a worker that has signalled COMMAND_READY. Its session
+// thread is the only reader; controller threads issue commands. Commands take
+// turns in the order they came, one in flight, and a turn lasts until the
+// command's serving use is closed. A queued DRAIN therefore reaches the worker
+// only after an EXECUTE before it has completed, so physical cleanup never
+// precedes use closure.
 //
-// Runtime authority stays in the runtime: the router invokes the guarded acquire/
-// release/request_drain/acknowledge_backend_cleanup operations, never holding the
-// runtime lock across a network or backend wait.
+// The runtime lock is never held across a network or backend wait.
 // ---------------------------------------------------------------------------
-class WorkerRouter {
+class WorkerLink {
  public:
-  WorkerRouter(std::uint64_t session_id, WorkerId w, WorkerBootId b,
-               EngineIncarnationId inc, EngineId eid);
-  ~WorkerRouter();
+  WorkerLink(std::shared_ptr<net::TcpSocket> sock, WorkerId w, WorkerBootId b, EngineIncarnationId inc)
+      : sock_(std::move(sock)), worker_id_(w), worker_boot_(b), inc_(inc) {}
 
   WorkerId worker_id() const { return worker_id_; }
   WorkerBootId worker_boot() const { return worker_boot_; }
   EngineIncarnationId incarnation() const { return inc_; }
-  EngineId engine_id() const { return engine_id_; }
-  std::uint64_t session_id() const { return session_id_; }
 
-  bool alive() const { return alive_.load(); }
-  bool ready() const { return ready_.load(); }
+  // A command's turn. False when the worker is gone or too many commands wait.
+  class Turn {
+   public:
+    explicit Turn(WorkerLink& link);
+    ~Turn();
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    explicit operator bool() const { return taken_; }
+   private:
+    WorkerLink& link_;
+    bool taken_{false};
+  };
 
-  // Adopt the worker socket (called by the session thread right before entering
-  // the dispatcher loop). Returns false if already adopted/dead.
-  bool adopt(net::TcpSocket sock);
+  // Sends a command and returns the fields of its answer, which must be of the
+  // given type and carry the command's identity. Nothing when the worker ends or
+  // answers anything else; it is cut off then.
+  std::optional<Fields> exchange(const ProtocolMessage& command, MessageType answer, std::uint64_t command_id);
 
-  // Controller-thread entry point: enqueue a command and return a future to the
-  // correlated reply. Rejects (future immediately resolved with an error) if the
-  // router is not ready or the bounded queue is full.
-  std::future<CommandReply> enqueue(MessageType type, std::uint64_t command_id,
-                                    std::uint32_t epoch, std::uint32_t authority,
-                                    std::map<std::string, std::string> params);
-
-  // The dispatcher loop. Blocks until the worker disconnects or the router is
-  // failed. Runs on the worker's session thread.
-  void run(SessionShared& shared);
-
-  // Mark the router dead (worker disconnected/fenced) and fail every pending
-  // command (and the in-flight one) with an error.
-  void fail(const std::string& reason);
-
-  // How many commands are currently pending.
-  std::size_t pending_count() const;
+  void read_answers();  // session thread: until the connection ends
+  void end();           // no command succeeds any more
+  void interrupt() { sock_->interrupt(); }
+  void send_shutdown();
 
  private:
-  void process(WorkerCommand cmd, SessionShared& shared);
-  bool send_raw(const ProtocolMessage& m);
-  bool recv_raw(ProtocolMessage& out);
-  void fulfill_error(std::uint64_t command_id, const std::string& msg);
-  bool check_cycle(SessionShared& shared, std::uint32_t epoch, std::uint32_t authority,
-                   std::string& err);
-
-  std::uint64_t session_id_;
-  WorkerId worker_id_;
-  WorkerBootId worker_boot_;
-  EngineIncarnationId inc_;
-  EngineId engine_id_;
-
-  std::atomic<bool> ready_{false};
-  std::atomic<bool> alive_{true};
-
-  mutable std::mutex sock_mtx_;   // protects socket ownership transition.
-  net::TcpSocket sock_;           // owned once adopted.
-  mutable std::mutex wmtx_;       // serializes complete-frame writes.
-
-  mutable std::mutex qmtx_;
-  std::condition_variable qcv_;
-  std::deque<WorkerCommand> queue_;
-  std::size_t max_queue_{64};
+  static constexpr std::size_t kMaxWaiting = 64;
+  const std::shared_ptr<net::TcpSocket> sock_;
+  const WorkerId worker_id_;
+  const WorkerBootId worker_boot_;
+  const EngineIncarnationId inc_;
+  std::mutex mtx_;
+  std::condition_variable changed_;
+  bool gone_{false};
+  bool awaited_{false};
+  std::optional<ProtocolMessage> answer_;
+  std::uint64_t next_turn_{0}, current_turn_{0};
 };
 
-struct SessionShared {
-  EngineResidency runtime;
-  std::mutex mtx;
-  std::map<std::uint64_t, std::string> session_owner;
-  std::map<std::uint64_t, EngineIncarnationId> session_inc;
-  std::map<std::uint64_t, ServingUseId> session_use;
-  std::uint64_t next_session{1};
-
-  // Worker command routing registry. An incarnation binds to at most one worker
-  // router at a time; boot_to_inc validates worker-boot binding.
-  std::map<EngineIncarnationId, std::shared_ptr<WorkerRouter>> worker_router;
-  std::map<std::pair<std::uint64_t, std::uint64_t>, EngineIncarnationId> boot_to_inc;
-
-  explicit SessionShared(Clock& c) : runtime(c) {}
+struct Session {
+  explicit Session(net::TcpSocket s) : sock(std::make_shared<net::TcpSocket>(std::move(s))) {}
+  const std::shared_ptr<net::TcpSocket> sock;
+  std::atomic<bool> done{false};
+  std::thread thread;
+  // The incarnation whose worker this connection is, and the uses it acquired.
+  // Touched by the session's own thread only.
+  EngineIncarnationId incarnation;
+  WorkerId worker;
+  WorkerBootId boot;
+  std::map<std::uint64_t, ServingUseToken> uses;
 };
 
-void run_session(SessionShared& shared, net::TcpSocket sock);
+class Coordinator {
+ public:
+  Coordinator(Clock& clock, std::string state_path);
+  // Loads the state file, if there is one. A file that cannot be used is an error.
+  bool recover(std::string& error);
+  bool save(std::string& error);
+  // Serves until SHUTDOWN.
+  int serve(std::uint16_t port);
+
+ private:
+  void run_session(Session& s);
+  // Handles one request; the answer goes back on the same connection.
+  ProtocolMessage handle(Session& s, const ProtocolMessage& m, const Fields& f);
+  ProtocolMessage register_worker(Session& s, const Fields& f);
+  ProtocolMessage publish(Session& s, const Fields& f);
+  ProtocolMessage prepare(Session& s);
+  ProtocolMessage activate(Session& s, const Fields& f);
+  ProtocolMessage acquire(Session& s, const Fields& f);
+  ProtocolMessage release(Session& s, const Fields& f);
+  ProtocolMessage replace(const Fields& f);
+  ProtocolMessage execute(const ProtocolMessage& m, const Fields& f);
+  ProtocolMessage drain(Session& s, const ProtocolMessage& m, const Fields& f);
+  ProtocolMessage command_ready(Session& s);
+  void end_session(Session& s);
+  void check_current(std::uint32_t epoch, std::uint32_t authority) const;
+  void require_admitting(EngineIncarnationId id) const;
+  std::shared_ptr<WorkerLink> link_of(EngineIncarnationId target, std::uint64_t boot);
+  void save_if_configured();
+
+  EngineResidency runtime_;
+  const std::string state_path_;
+  std::uint16_t port_{0};
+  std::atomic<bool> stopping_{false};
+  std::mutex save_mtx_;  // an older state never replaces a newer one
+  std::mutex mtx_;       // links_ and owners_
+  std::map<EngineIncarnationId, std::shared_ptr<WorkerLink>> links_;
+  std::map<EngineIncarnationId, Session*> owners_;  // the connection each live worker has now
+};
 
 ReadinessProfileId seed_reference_engine(EngineResidency& rt, EngineDefinition& out_def);
 
-// Runs the reference coordinator accept loop; returns the bound port.
+// Runs the reference coordinator until SHUTDOWN; returns its exit code.
 int run_coordinator(std::uint16_t port, const std::string& state_path = "");
 
 }  // namespace engine_residency

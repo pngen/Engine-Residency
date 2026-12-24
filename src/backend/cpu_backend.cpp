@@ -2,6 +2,7 @@
 #include "engine_residency/units.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -39,9 +40,7 @@ class CpuReferenceBackend final : public ReferenceBackend {
     d.device_ordinal = ordinal;
     d.device_name = "x86-64 reference";
     d.compute_capability = "n/a";
-    d.device_mem_total = 1ULL * 1024 * 1024 * 1024;
-    d.device_mem_free = d.device_mem_total;
-    d.device_mem_base = 0;
+    // Host memory is not measured here: the sizes stay 0, which is unknown.
     d.has_device_context = true;
     d.has_graph_support = true;
     return d;
@@ -58,14 +57,14 @@ class CpuReferenceBackend final : public ReferenceBackend {
 
   bool bind_kernel(const std::string& kernel_key) override {
     kernel_key_ = kernel_key;
-    kernel_bound_ = !kernel_key.empty();
+    kernel_bound_ = prepared_ && kernel_key == "er-reference-kernel";  // the only one there is
     return kernel_bound_;
   }
 
   bool instantiate_graph(bool required) override {
-    graph_instantiated_ = true;
+    graph_instantiated_ = kernel_bound_;
     graph_required_ = required;
-    return true;
+    return graph_instantiated_;
   }
 
   ComputeResult warmup(std::uint32_t batch, std::uint32_t seq_len) override {
@@ -106,8 +105,11 @@ class CpuReferenceBackend final : public ReferenceBackend {
  private:
   ComputeResult run(const ComputeInput& in) {
     ComputeResult res;
+    if (!prepared_ || !kernel_bound_) { res.detail = "not prepared"; return res; }
+    const auto start = std::chrono::steady_clock::now();
     res.ok = true;
     res.output = cpu_reference_compute(in);
+    res.elapsed_ns = static_cast<DurationNs>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     res.seed = in.seed;
     res.bytes_moved = static_cast<Bytes>(in.input.size()) * sizeof(float);
     res.detail = "cpu-reference-compute";

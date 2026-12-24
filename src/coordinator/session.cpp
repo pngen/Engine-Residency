@@ -1,31 +1,28 @@
 #include "coordinator/session.hpp"
-#include "engine_residency/protocol.hpp"
-#include "engine_residency/components.hpp"
-#include "engine_residency/activation.hpp"
-#include "engine_residency/serving_use.hpp"
-#include "engine_residency/engine.hpp"
-#include "engine_residency/state.hpp"
-#include "engine_residency/replacement.hpp"
 
-#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <string>
 
-using engine_residency::detail::parse_payload;
-using engine_residency::detail::get;
-using engine_residency::detail::make_payload;
-
-namespace {
-std::uint64_t u(const std::map<std::string, std::string>& f, const std::string& k, std::uint64_t d = 0) {
-  auto it = f.find(k); if (it == f.end()) return d;
-  try { return std::stoull(it->second); } catch (...) { return d; }
-}
-}  // namespace
+#include "arguments.hpp"
+#include "engine_residency/activation.hpp"
+#include "engine_residency/components.hpp"
+#include "engine_residency/engine.hpp"
+#include "engine_residency/protocol.hpp"
+#include "engine_residency/replacement.hpp"
+#include "engine_residency/serving_use.hpp"
+#include "engine_residency/state.hpp"
 
 namespace engine_residency {
 
-inline const char* to_string_phase(ReplacementPlan::Phase p) noexcept {
+using detail::get;
+using detail::make_payload;
+using detail::parse_payload;
+
+namespace {
+
+const char* to_string_phase(ReplacementPlan::Phase p) noexcept {
   switch (p) {
     case ReplacementPlan::Phase::PLANNED: return "PLANNED";
     case ReplacementPlan::Phase::PREPARING: return "PREPARING";
@@ -37,6 +34,45 @@ inline const char* to_string_phase(ReplacementPlan::Phase p) noexcept {
   }
   return "UNKNOWN";
 }
+
+// A number field. What is not a number is refused, not read as something else.
+std::uint64_t number(const Fields& f, const std::string& key, std::uint64_t absent) {
+  auto it = f.find(key);
+  if (it == f.end()) return absent;
+  std::uint64_t v = 0;
+  if (!parseNumber(it->second.c_str(), v)) throw_error(ErrorCode::InvalidArgument, "field " + key + " is not a number");
+  return v;
+}
+std::uint64_t required(const Fields& f, const std::string& key) {
+  const std::uint64_t v = number(f, key, 0);
+  if (v == 0) throw_error(ErrorCode::InvalidArgument, "field " + key + " is required");
+  return v;
+}
+template <typename Enum>
+Enum enumerator(const Fields& f, const std::string& key, Enum last) {
+  if (f.find(key) == f.end()) throw_error(ErrorCode::InvalidArgument, "field " + key + " is required");
+  const std::uint64_t v = number(f, key, 0);
+  if (v > static_cast<std::uint64_t>(last)) throw_error(ErrorCode::InvalidArgument, "field " + key + " is out of range");
+  return static_cast<Enum>(v);
+}
+
+ProtocolMessage answer(MessageType type, const Fields& fields) {
+  ProtocolMessage m;
+  m.type = type;
+  m.payload = make_payload(fields);
+  return m;
+}
+ProtocolMessage accepted(Fields fields = {}) {
+  fields["ok"] = "true";
+  return answer(MessageType::REGISTER_ACK, fields);
+}
+ProtocolMessage refused(ErrorCode code, const std::string& why, Fields fields = {}) {
+  fields["code"] = std::to_string(static_cast<int>(code));
+  fields["msg"] = why;
+  return answer(MessageType::ERROR, fields);
+}
+
+}  // namespace
 
 ReadinessProfileId seed_reference_engine(EngineResidency& rt, EngineDefinition& out_def) {
   EngineDefinition def;
@@ -96,625 +132,428 @@ ReadinessProfileId seed_reference_engine(EngineResidency& rt, EngineDefinition& 
 }
 
 // ---------------------------------------------------------------------------
-// WorkerRouter
+// WorkerLink
 // ---------------------------------------------------------------------------
-WorkerRouter::WorkerRouter(std::uint64_t session_id, WorkerId w, WorkerBootId b,
-                           EngineIncarnationId inc, EngineId eid)
-    : session_id_(session_id), worker_id_(w), worker_boot_(b), inc_(inc), engine_id_(eid) {}
-WorkerRouter::~WorkerRouter() {
-  if (sock_.is_open()) sock_.close();
+WorkerLink::Turn::Turn(WorkerLink& link) : link_(link) {
+  std::unique_lock<std::mutex> lk(link_.mtx_);
+  if (link_.gone_ || link_.next_turn_ - link_.current_turn_ > kMaxWaiting) return;
+  const std::uint64_t mine = link_.next_turn_++;
+  link_.changed_.wait(lk, [&] { return link_.current_turn_ == mine; });
+  taken_ = true;
+}
+WorkerLink::Turn::~Turn() {
+  if (!taken_) return;
+  std::lock_guard<std::mutex> lk(link_.mtx_);
+  ++link_.current_turn_;
+  link_.changed_.notify_all();
 }
 
-std::size_t WorkerRouter::pending_count() const {
-  std::lock_guard<std::mutex> lk(qmtx_);
-  return queue_.size();
-}
-
-bool WorkerRouter::adopt(net::TcpSocket sock) {
-  std::lock_guard<std::mutex> lk(sock_mtx_);
-  if (sock_.is_open() || !alive_.load()) return false;
-  sock_ = std::move(sock);
-  return true;
-}
-
-std::future<CommandReply> WorkerRouter::enqueue(MessageType type, std::uint64_t command_id,
-                                                std::uint32_t epoch, std::uint32_t authority,
-                                                std::map<std::string, std::string> params) {
-  std::promise<CommandReply> p;
-  std::future<CommandReply> fut = p.get_future();
-  bool accepted = false;
+std::optional<Fields> WorkerLink::exchange(const ProtocolMessage& command, MessageType type, std::uint64_t command_id) {
+  std::optional<ProtocolMessage> got;
   {
-    std::lock_guard<std::mutex> lk(qmtx_);
-    if (ready_.load() && alive_.load() && queue_.size() < max_queue_) {
-      WorkerCommand cmd;
-      cmd.type = type;
-      cmd.command_id = command_id;
-      cmd.epoch = epoch;
-      cmd.authority = authority;
-      cmd.params = std::move(params);
-      cmd.promise = std::move(p);
-      queue_.push_back(std::move(cmd));
-      accepted = true;
-    }
+    std::unique_lock<std::mutex> lk(mtx_);
+    if (gone_) return std::nullopt;
+    awaited_ = true;
+    answer_.reset();
+    lk.unlock();
+    if (!sock_->send_frame(command)) sock_->interrupt();
+    lk.lock();
+    changed_.wait(lk, [&] { return answer_.has_value() || gone_; });
+    got = std::move(answer_);
+    answer_.reset();
   }
-  if (accepted) {
-    qcv_.notify_one();
-  } else {
-    CommandReply rep;
-    rep.ok = false;
-    rep.detail = "router not ready or pending command queue full";
-    rep.fields["msg"] = rep.detail;
-    p.set_value(rep);
-  }
-  return fut;
+  if (!got) return std::nullopt;
+  Fields fields = parse_payload(got->payload);
+  // Another answer than the one awaited leaves nothing known about the worker.
+  if (got->type != type || get(fields, "cmd_id", "") != std::to_string(command_id)) { sock_->interrupt(); return std::nullopt; }
+  return fields;
 }
 
-bool WorkerRouter::send_raw(const ProtocolMessage& m) {
-  std::lock_guard<std::mutex> lk(wmtx_);
-  return sock_.send_frame(m);
+void WorkerLink::read_answers() {
+  ProtocolMessage m;
+  while (sock_->recv_frame(m)) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (!awaited_) break;  // a command-ready worker only answers
+    awaited_ = false;
+    answer_ = std::move(m);
+    changed_.notify_all();
+  }
+  end();
+}
+void WorkerLink::end() {
+  std::lock_guard<std::mutex> lk(mtx_);
+  gone_ = true;
+  changed_.notify_all();
+}
+void WorkerLink::send_shutdown() {
+  ProtocolMessage m;
+  m.type = MessageType::SHUTDOWN;
+  sock_->send_frame(m);  // the worker reads it after the command it works on
 }
 
-bool WorkerRouter::recv_raw(ProtocolMessage& out) {
-  // Only the dispatcher thread reads; this is the single socket reader.
-  return sock_.recv_frame(out);
+// ---------------------------------------------------------------------------
+// Coordinator: requests
+// ---------------------------------------------------------------------------
+void Coordinator::check_current(std::uint32_t epoch, std::uint32_t authority) const {
+  if (epoch != 0 && epoch != runtime_.current_epoch().raw()) throw_error(ErrorCode::StaleEpoch, "stale epoch traffic");
+  if (authority != 0 && authority != runtime_.current_authority().raw()) throw_error(ErrorCode::StaleAuthority, "stale authority traffic");
+}
+void Coordinator::require_admitting(EngineIncarnationId id) const {
+  if (runtime_.incarnation_is_fenced(id) || runtime_.drain_state(id).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
 }
 
-bool WorkerRouter::check_cycle(SessionShared& shared, std::uint32_t epoch,
-                               std::uint32_t authority, std::string& err) {
-  if (epoch != 0 && epoch != shared.runtime.current_epoch().raw()) {
-    err = std::string("stale epoch: ") + std::to_string(epoch);
-    return false;
-  }
-  if (authority != 0 && authority != shared.runtime.current_authority().raw()) {
-    err = std::string("stale authority: ") + std::to_string(authority);
-    return false;
-  }
-  return true;
+std::shared_ptr<WorkerLink> Coordinator::link_of(EngineIncarnationId target, std::uint64_t boot) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = links_.find(target);
+  if (it == links_.end()) throw_error(ErrorCode::NotFound, "no command-ready worker bound to target incarnation");
+  if (boot != 0 && it->second->worker_boot().raw() != boot) throw_error(ErrorCode::StaleIncarnation, "worker boot binding mismatch");
+  return it->second;
 }
 
-void WorkerRouter::run(SessionShared& shared) {
-  {
-    std::lock_guard<std::mutex> lk(qmtx_);
-    if (!alive_.load()) return;
-    ready_.store(true);
+ProtocolMessage Coordinator::register_worker(Session& s, const Fields& f) {
+  const WorkerId w(required(f, "worker_id"));
+  const WorkerBootId b(required(f, "worker_boot"));
+  const SourceId src(required(f, "source_id"));
+  const SourceBootId srcb(required(f, "source_boot"));
+  const std::uint64_t pid = number(f, "pid", 0);
+  if (pid > 0xFFFFFFFFull) throw_error(ErrorCode::InvalidArgument, "field pid is out of range");
+  std::lock_guard<std::mutex> lk(mtx_);
+  if (s.incarnation.is_valid() && !runtime_.incarnation_is_fenced(s.incarnation))
+    throw_error(ErrorCode::RegistrationRejected, "this connection has a registered worker already");
+  EngineIncarnation reg;
+  // A worker that comes back under its boot is the same process: it keeps its
+  // incarnation and revalidates.
+  for (const auto& i : runtime_.incarnations()) {
+    if (i.worker_id == w && i.worker_boot == b && !runtime_.incarnation_is_fenced(i.incarnation_id) && owners_.count(i.incarnation_id) == 0) reg = i;
   }
-  qcv_.notify_all();
-  while (alive_.load()) {
-    WorkerCommand cmd;
-    {
-      std::unique_lock<std::mutex> lk(qmtx_);
-      qcv_.wait(lk, [&]() { return !queue_.empty() || !alive_.load(); });
-      if (!alive_.load() && queue_.empty()) break;
-      cmd = std::move(queue_.front());
-      queue_.pop_front();
-    }
-    process(std::move(cmd), shared);
+  const bool reconnected = reg.incarnation_id.is_valid();
+  if (!reconnected) {
+    const RegistrationPermit permit = runtime_.issue_registration_permit(w, b, src, srcb);
+    EngineIncarnation inc;
+    inc.engine_id = EngineId(1);
+    inc.worker_id = w; inc.worker_boot = b; inc.source_id = src; inc.source_boot = srcb;
+    inc.process.pid = static_cast<std::uint32_t>(pid); inc.process.label = get(f, "label", "worker");
+    inc.backend_id = BackendId(1); inc.backend_generation = BackendGeneration(1);
+    reg = runtime_.register_incarnation(inc, permit);
+    // The process this one replaces is cut off.
+    for (auto& [id, owner] : owners_) if (owner != &s && runtime_.incarnation_is_fenced(id)) owner->sock->interrupt();
   }
-  // Worker disconnected or failed: settle anything remaining.
-  fail("worker session ended");
+  if (s.incarnation.is_valid()) owners_.erase(s.incarnation);
+  s.incarnation = reg.incarnation_id;
+  s.worker = w;
+  s.boot = b;
+  owners_[reg.incarnation_id] = &s;
+  return accepted({{"incarnation_id", std::to_string(reg.incarnation_id.raw())},
+                   {"incarnation_generation", std::to_string(reg.incarnation_generation.raw())},
+                   {"readiness_gen", std::to_string(reg.readiness_generation.raw())},
+                   {"reconnected", reconnected ? "true" : "false"},
+                   {"epoch", std::to_string(runtime_.current_epoch().raw())},
+                   {"authority", std::to_string(runtime_.current_authority().raw())}});
 }
 
-void WorkerRouter::fail(const std::string& reason) {
-  alive_.store(false);
-  std::deque<WorkerCommand> q;
-  {
-    std::lock_guard<std::mutex> lk(qmtx_);
-    q.swap(queue_);
+ProtocolMessage Coordinator::publish(Session& s, const Fields& f) {
+  // Evidence comes from the worker it is about.
+  if (!s.incarnation.is_valid() || number(f, "incarnation_id", s.incarnation.raw()) != s.incarnation.raw())
+    throw_error(ErrorCode::NotPermitted, "evidence is published by its own registered worker");
+  require_admitting(s.incarnation);
+  ComponentEvidence ev;
+  ev.incarnation_id = s.incarnation;
+  ev.category = enumerator(f, "category", ComponentCategory::WARMUP);
+  ev.state = enumerator(f, "state", ComponentState::REVALIDATION_REQUIRED);
+  ev.provenance = f.count("provenance") != 0 ? enumerator(f, "provenance", Provenance::UNKNOWN) : Provenance::REPORTED;
+  ev.subject = get(f, "subject", "");
+  ev.namespace_ = get(f, "ns", "er");
+  ev.detail = get(f, "detail", "");
+  ev.model_generation = ModelGeneration(number(f, "model_gen", 0));
+  ev.kv_capacity_generation = KvCapacityGeneration(number(f, "kv_gen", 0));
+  ev.kernel_generation = KernelGeneration(number(f, "kernel_gen", 0));
+  ev.graph_generation = GraphGeneration(number(f, "graph_gen", 0));
+  if (f.count("compat") != 0) ev.compatibility = CompatibilityKey::with_namespace(get(f, "compat", ""));
+  ev.size_bytes = number(f, "size_bytes", 0);
+  ev.elapsed_ns = number(f, "elapsed_ns", 0);
+  ev.coordinator_epoch = runtime_.current_epoch();
+  const ComponentEvidence pub = runtime_.publish_component(ev);
+  return answer(MessageType::PREPARE_RESULT, {{"ok", "true"}, {"evidence_id", std::to_string(pub.evidence_id.raw())}});
+}
+
+ProtocolMessage Coordinator::prepare(Session& s) {
+  const PreparationPlan plan = runtime_.create_preparation_plan(s.incarnation, ReadinessProfileId(1), DesiredResidency::WARM);
+  PreparationAttempt a = runtime_.begin_preparation(plan);
+  try {
+    for (std::size_t i = 0; i < plan.steps.size(); ++i) a = runtime_.step_preparation(a.attempt_id);
+    a = runtime_.complete_preparation(a.attempt_id);
+  } catch (const DomainError&) {
+    try { runtime_.rollback_preparation(a.attempt_id, "preparation failed"); } catch (const DomainError&) { /* it has ended already */ }
+    throw;
   }
-  CommandReply rep;
-  rep.ok = false;
-  rep.detail = "worker failed: " + reason;
-  rep.fields["msg"] = rep.detail;
-  for (auto& c : q) {
-    try { c.promise.set_value(rep); } catch (...) { /* already set */ }
-  }
-  qcv_.notify_all();
-  {
-    std::lock_guard<std::mutex> lk(sock_mtx_);
-    if (sock_.is_open()) sock_.close();
-  }
+  return answer(MessageType::PREPARE_RESULT, {{"ok", a.published_ready ? "true" : "false"}, {"preparation", to_string(a.state)},
+                                              {"readiness_gen", std::to_string(runtime_.current_readiness_generation(s.incarnation).raw())}});
+}
+
+ProtocolMessage Coordinator::activate(Session& s, const Fields& f) {
+  const EngineIncarnationId target(number(f, "incarnation_id", s.incarnation.raw()));
+  require_admitting(target);
+  ActivationRequest req;
+  req.incarnation_id = target;
+  req.engine_id = EngineId(1);
+  req.profile_id = ReadinessProfileId(1);
+  const std::uint64_t rgen = number(f, "readiness_gen", 0);
+  req.readiness_generation = rgen != 0 ? ReadinessGeneration(rgen) : runtime_.current_readiness_generation(target);
+  req.standby_generation = StandbyGeneration(1);
+  req.caller_authority = runtime_.current_authority();
+  req.slot_id = EngineSlotId(number(f, "slot_id", 1));
+  req.caller = get(f, "caller", "controller");
+  const ActivationRecord rec = runtime_.activate(req);
+  return accepted({{"activation_id", std::to_string(rec.activation_id.raw())}, {"activation_gen", std::to_string(rec.activation_generation.raw())},
+                   {"state", to_string(rec.state)}});
 }
 
 namespace {
-bool acquire_use_for(WorkerRouter& r, SessionShared& shared,
-                     const std::map<std::string, std::string>& params,
-                     ServingUseId& use_id, std::string& err) {
+// The generations a request leaves out are the current ones; the acquisition
+// compares them again under the runtime's lock.
+ServingUseToken wanted_use(EngineResidency& rt, EngineIncarnationId target, const Fields& f) {
   ServingUseToken tok;
-  tok.incarnation_id = r.incarnation();
-  tok.incarnation_generation = EngineIncarnationGeneration(1);
-  tok.engine_id = r.engine_id();
-  tok.engine_generation = EngineGeneration(1);
+  tok.incarnation_id = target;
   tok.profile_id = ReadinessProfileId(1);
-  tok.readiness_generation = ReadinessGeneration((std::uint64_t)u(params, "readiness_gen", 1));
-  tok.activation_generation = ActivationGeneration((std::uint64_t)u(params, "activation_gen", 1));
-  tok.execution_id = ExecutionId((std::uint64_t)u(params, "execution_id", 1));
-  tok.workload_id = WorkloadId((std::uint64_t)u(params, "workload_id", 1));
-  try {
-    ServingUseToken got = shared.runtime.acquire_serving_use(tok, "coordinator");
-    use_id = got.use_id;
-    return true;
-  } catch (const DomainError& e) {
-    err = e.what();
-    return false;
-  }
-}
-void release_use_for(WorkerRouter& r, SessionShared& shared, ServingUseId use_id,
-                     WorkOutcome outcome, const std::string& detail) {
-  try {
-    ServingUseToken rel;
-    rel.use_id = use_id;
-    rel.incarnation_id = r.incarnation();
-    rel.incarnation_generation = EngineIncarnationGeneration(1);
-    shared.runtime.release_serving_use(rel, outcome, detail);
-  } catch (...) { /* best effort: the use may already be closed (stale/replace) */ }
+  const std::uint64_t rgen = number(f, "readiness_gen", 0);
+  tok.readiness_generation = rgen != 0 ? ReadinessGeneration(rgen) : rt.current_readiness_generation(target);
+  tok.activation_generation = ActivationGeneration(number(f, "activation_gen", 0));
+  tok.execution_id = ExecutionId(number(f, "execution_id", 0));
+  tok.workload_id = WorkloadId(number(f, "workload_id", 0));
+  return tok;
 }
 }  // namespace
 
-void WorkerRouter::process(WorkerCommand cmd, SessionShared& shared) {
-  std::string err;
-  if (!check_cycle(shared, cmd.epoch, cmd.authority, err)) {
-    CommandReply rep; rep.ok = false; rep.detail = err; rep.fields["msg"] = err;
-    try { cmd.promise.set_value(rep); } catch (...) {}
-    return;
-  }
-  if (cmd.type == MessageType::EXECUTE) {
-    if (shared.runtime.incarnation_is_fenced(inc_) || shared.runtime.drain_state(inc_).admission_fenced) {
-      CommandReply rep; rep.ok = false; rep.detail = "incarnation fenced/drained"; rep.fields["msg"] = rep.detail;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    ServingUseId use_id;
-    std::string aerr;
-    if (!acquire_use_for(*this, shared, cmd.params, use_id, aerr)) {
-      CommandReply rep; rep.ok = false; rep.detail = aerr; rep.fields["msg"] = aerr;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    ProtocolMessage fwd;
-    fwd.type = MessageType::EXECUTE;
-    fwd.epoch = cmd.epoch;
-    fwd.authority = cmd.authority;
-    fwd.payload = make_payload({
-        {"cmd_id", std::to_string(cmd.command_id)},
-        {"seed", get(cmd.params, "seed", "42")},
-        {"batch", get(cmd.params, "batch", "1")},
-        {"seq_len", get(cmd.params, "seq_len", "16")},
-        {"hold_iters", get(cmd.params, "hold_iters", "0")},
-        {"marker", get(cmd.params, "marker", "")},
-        {"hold_barrier", get(cmd.params, "hold_barrier", "")},
-    });
-    if (!send_raw(fwd)) {
-      release_use_for(*this, shared, use_id, WorkOutcome::FAILED, "worker disconnected during execute");
-      fail("worker disconnected during execute");
-      CommandReply rep; rep.ok = false; rep.detail = "worker disconnected during execute"; rep.fields["msg"] = rep.detail;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    ProtocolMessage resp;
-    if (!recv_raw(resp)) {
-      release_use_for(*this, shared, use_id, WorkOutcome::FAILED, "worker read failed during execute");
-      fail("worker read failed during execute");
-      CommandReply rep; rep.ok = false; rep.detail = "worker read failed during execute"; rep.fields["msg"] = rep.detail;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    bool comp = (resp.type != MessageType::ERROR);
-    release_use_for(*this, shared, use_id, comp ? WorkOutcome::COMPLETED : WorkOutcome::FAILED,
-                    comp ? "execute completed" : "worker reported failure");
-    CommandReply rep;
-    rep.ok = comp;
-    rep.fields = parse_payload(resp.payload);
-    rep.detail = get(rep.fields, "detail", "execute result");
-    if (!rep.ok && rep.fields.find("msg") == rep.fields.end()) rep.fields["msg"] = rep.detail;
-    try { cmd.promise.set_value(rep); } catch (...) {}
-    return;
-  }
-
-  if (cmd.type == MessageType::DRAIN) {
-    ProtocolMessage fwd;
-    fwd.type = MessageType::DRAIN;
-    fwd.epoch = cmd.epoch;
-    fwd.authority = cmd.authority;
-    fwd.payload = make_payload({{"cmd_id", std::to_string(cmd.command_id)}, {"marker", get(cmd.params, "marker", "")}});
-    if (!send_raw(fwd)) {
-      fail("worker disconnected during drain");
-      CommandReply rep; rep.ok = false; rep.detail = "worker disconnected during drain"; rep.fields["msg"] = rep.detail;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    ProtocolMessage resp;
-    if (!recv_raw(resp)) {
-      fail("worker read failed during drain");
-      CommandReply rep; rep.ok = false; rep.detail = "worker read failed during drain"; rep.fields["msg"] = rep.detail;
-      try { cmd.promise.set_value(rep); } catch (...) {}
-      return;
-    }
-    std::string aerr;
-    try { shared.runtime.acknowledge_backend_cleanup(inc_); }
-    catch (const DomainError& e) { aerr = e.what(); }
-    DrainState st = shared.runtime.drain_state(inc_);
-    CommandReply rep;
-    rep.ok = (resp.type != MessageType::ERROR) && aerr.empty();
-    rep.fields = parse_payload(resp.payload);
-    rep.fields["drain_phase"] = std::string(to_string(st.phase));
-    rep.detail = aerr.empty() ? get(rep.fields, "detail", "drain complete") : aerr;
-    if (!rep.ok && rep.fields.find("msg") == rep.fields.end()) rep.fields["msg"] = rep.detail;
-    try { cmd.promise.set_value(rep); } catch (...) {}
-    return;
-  }
-
-  CommandReply rep; rep.ok = false; rep.detail = "unsupported routed command"; rep.fields["msg"] = rep.detail;
-  try { cmd.promise.set_value(rep); } catch (...) {}
+ProtocolMessage Coordinator::acquire(Session& s, const Fields& f) {
+  const EngineIncarnationId target(number(f, "incarnation_id", number(f, "target_incarnation", s.incarnation.raw())));
+  require_admitting(target);
+  const ServingUseToken got = runtime_.acquire_serving_use(wanted_use(runtime_, target, f), get(f, "caller", "controller"));
+  s.uses[got.use_id.raw()] = got;
+  return accepted({{"use_id", std::to_string(got.use_id.raw())}, {"use_gen", std::to_string(got.use_generation.raw())}});
 }
 
-namespace {
-bool reply_to_controller(net::TcpSocket& sock, const CommandReply& rep,
-                         std::uint64_t cmd_id, std::uint64_t epoch, std::uint64_t authority) {
-  ProtocolMessage ack;
-  ack.type = rep.ok ? MessageType::REGISTER_ACK : MessageType::ERROR;
-  ack.epoch = (std::uint32_t)epoch;
-  ack.authority = (std::uint32_t)authority;
-  std::map<std::string, std::string> fields = rep.fields;
-  fields["cmd_id"] = std::to_string(cmd_id);
-  if (!rep.ok && fields.find("msg") == fields.end()) fields["msg"] = rep.detail;
-  if (fields.find("detail") == fields.end()) fields["detail"] = rep.detail;
-  ack.payload = make_payload(fields);
-  return sock.send_frame(ack);
+ProtocolMessage Coordinator::release(Session& s, const Fields& f) {
+  // A use is released by the connection that acquired it. A drain fences
+  // admission, not completion: a use admitted before it is still released.
+  auto it = s.uses.find(required(f, "use_id"));
+  if (it == s.uses.end() || number(f, "incarnation_id", it->second.incarnation_id.raw()) != it->second.incarnation_id.raw())
+    throw_error(ErrorCode::UnknownUse, "this connection holds no such serving use");
+  const ServingUseToken tok = it->second;
+  s.uses.erase(it);
+  const bool ok = get(f, "ok", "1") == "1";
+  runtime_.release_serving_use(tok, ok ? WorkOutcome::COMPLETED : WorkOutcome::FAILED, get(f, "detail", "released"));
+  return accepted();
 }
 
-std::shared_ptr<WorkerRouter> find_router(SessionShared& shared, EngineIncarnationId target,
-                                          std::uint64_t target_boot, std::string& why) {
-  std::shared_ptr<WorkerRouter> router;
-  {
-    std::lock_guard<std::mutex> lk(shared.mtx);
-    auto it = shared.worker_router.find(target);
-    if (it != shared.worker_router.end()) router = it->second;
+ProtocolMessage Coordinator::replace(const Fields& f) {
+  const std::string action = get(f, "replacement_action", "");
+  ReplacementPlan plan;
+  if (action == "begin") {
+    plan.engine_id = EngineId(1);
+    plan.old_incarnation = EngineIncarnationId(required(f, "old_incarnation"));
+    plan.candidate_incarnation = EngineIncarnationId(required(f, "candidate_incarnation"));
+    plan.epoch = runtime_.current_epoch();
+    plan.authority = runtime_.current_authority();
+    plan.make_before_break = number(f, "make_before_break", 1) != 0;
+    plan = runtime_.begin_replacement(plan);
+  } else if (action == "commit") {
+    plan = runtime_.commit_cutover(ReplacementId(required(f, "replacement_id")));
+  } else if (action == "retire") {
+    plan = runtime_.retire_old(ReplacementId(required(f, "replacement_id")));
+  } else {
+    throw_error(ErrorCode::InvalidArgument, "unknown replacement_action");
   }
-  if (!router) { why = "no worker bound to target incarnation"; return nullptr; }
-  if (target_boot != 0 && router->worker_boot().raw() != target_boot) {
-    why = "worker boot binding mismatch";
-    return nullptr;
-  }
-  if (!router->ready()) { why = "worker is not command-ready"; return nullptr; }
-  return router;
+  return accepted({{"replacement_id", std::to_string(plan.replacement_id.raw())}, {"phase", to_string_phase(plan.phase)}});
 }
 
-void route_execute(SessionShared& shared, net::TcpSocket& sock,
-                   const std::map<std::string, std::string>& f,
-                   std::uint32_t epoch, std::uint32_t authority,
-                   EngineIncarnationId target, std::uint64_t target_boot) {
-  std::string why;
-  auto router = find_router(shared, target, target_boot, why);
-  if (!router) {
-    CommandReply rep; rep.ok = false; rep.detail = why; rep.fields["msg"] = why;
-    reply_to_controller(sock, rep, u(f, "cmd_id", 0), epoch, authority);
-    return;
-  }
-  std::uint64_t cmd_id = u(f, "cmd_id", 0);
-  auto fut = router->enqueue(MessageType::EXECUTE, cmd_id, epoch, authority, f);
-  auto status = fut.wait_for(std::chrono::seconds(60));
-  if (status != std::future_status::ready) {
-    CommandReply rep; rep.ok = false; rep.detail = "execute timed out awaiting worker";
-    reply_to_controller(sock, rep, cmd_id, epoch, authority);
-    return;
-  }
-  CommandReply rep = fut.get();
-  reply_to_controller(sock, rep, cmd_id, epoch, authority);
-}
-
-void route_drain(SessionShared& shared, net::TcpSocket& sock,
-                 const std::map<std::string, std::string>& f,
-                 std::uint32_t epoch, std::uint32_t authority,
-                 EngineIncarnationId target, std::uint64_t target_boot) {
-  std::string why;
-  auto router = find_router(shared, target, target_boot, why);
-  if (!router) {
-    CommandReply rep; rep.ok = false; rep.detail = why; rep.fields["msg"] = why;
-    reply_to_controller(sock, rep, u(f, "cmd_id", 0), epoch, authority);
-    return;
-  }
-  std::uint64_t cmd_id = u(f, "cmd_id", 0);
+ProtocolMessage Coordinator::execute(const ProtocolMessage& m, const Fields& f) {
+  const EngineIncarnationId target(required(f, "target_incarnation"));
+  const std::uint64_t cmd_id = number(f, "cmd_id", 0);
+  Fields out{{"cmd_id", std::to_string(cmd_id)}};
+  const std::uint64_t batch = number(f, "batch", 1), seq_len = number(f, "seq_len", 16);
+  if (batch == 0 || seq_len == 0 || batch > 0xFFFFFFFFull || seq_len > 0xFFFFFFFFull) throw_error(ErrorCode::InvalidArgument, "impossible shape");
+  const auto link = link_of(target, number(f, "target_worker_boot", 0));
+  WorkerLink::Turn turn(*link);
+  if (!turn) return refused(ErrorCode::ProcessLost, "worker is gone or has too many pending commands", out);
+  // While the command waited, its authority may have ended.
+  check_current(m.epoch, m.authority);
+  require_admitting(target);
+  const ServingUseToken use = runtime_.acquire_serving_use(wanted_use(runtime_, target, f), "coordinator");
+  ProtocolMessage cmd;
+  cmd.type = MessageType::EXECUTE;
+  cmd.epoch = static_cast<std::uint32_t>(runtime_.current_epoch().raw());
+  cmd.authority = static_cast<std::uint32_t>(runtime_.current_authority().raw());
+  cmd.payload = make_payload({{"cmd_id", std::to_string(cmd_id)}, {"seed", std::to_string(number(f, "seed", 42))}, {"batch", std::to_string(batch)},
+                              {"seq_len", std::to_string(seq_len)}, {"hold_iters", std::to_string(number(f, "hold_iters", 0))},
+                              {"marker", get(f, "marker", "")}, {"hold_barrier", get(f, "hold_barrier", "")}});
+  const auto got = link->exchange(cmd, MessageType::EXECUTION_RESULT, cmd_id);
+  const bool ok = got && get(*got, "ok", "0") == "1";
   try {
-    if (shared.runtime.incarnation_is_fenced(target)) throw_error(ErrorCode::FencedWorker, "fenced incarnation");
-    shared.runtime.request_drain(target);
+    runtime_.release_serving_use(use, ok ? WorkOutcome::COMPLETED : WorkOutcome::FAILED, ok ? "execute completed" : "execute failed");
   } catch (const DomainError& e) {
-    CommandReply rep; rep.ok = false; rep.detail = e.what(); rep.fields["msg"] = e.what();
-    reply_to_controller(sock, rep, cmd_id, epoch, authority);
-    return;
+    // A fence has closed the use meanwhile: the result comes too late.
+    return refused(e.code(), std::string("execution result is stale: ") + e.what(), out);
   }
-  auto fut = router->enqueue(MessageType::DRAIN, cmd_id, epoch, authority, f);
-  auto status = fut.wait_for(std::chrono::seconds(60));
-  if (status != std::future_status::ready) {
-    CommandReply rep; rep.ok = false; rep.detail = "drain timed out awaiting worker";
-    reply_to_controller(sock, rep, cmd_id, epoch, authority);
-    return;
-  }
-  CommandReply rep = fut.get();
-  reply_to_controller(sock, rep, cmd_id, epoch, authority);
+  if (!got) return refused(ErrorCode::ProcessLost, "worker ended during execute", out);
+  for (const auto& kv : *got) out.emplace(kv.first, kv.second);
+  return ok ? answer(MessageType::REGISTER_ACK, out) : refused(ErrorCode::BackendError, "worker reported failure", out);
 }
-}  // namespace
 
-void run_session(SessionShared& shared, net::TcpSocket sock) {
-  std::uint64_t sid = 0;
-  { std::lock_guard<std::mutex> lk(shared.mtx); sid = shared.next_session++; }
-  bool running = true;
-  EngineIncarnationId inc_id;
-  while (running) {
-    ProtocolMessage msg;
-    if (!sock.recv_frame(msg)) break;
-    auto f = parse_payload(msg.payload);
-    if (msg.epoch != 0 && msg.epoch != shared.runtime.current_epoch().raw()) {
-      ProtocolMessage ack; ack.type = MessageType::ERROR;
-      ack.payload = make_payload({{"code",std::to_string((int)ErrorCode::StaleEpoch)},{"msg","stale epoch traffic"}});
-      sock.send_frame(ack);
-      continue;
-    }
-    switch (msg.type) {
-      case MessageType::HELLO: {
-        ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-        ack.epoch = msg.epoch; ack.authority = msg.authority;
-        ack.payload = make_payload({{"ok","true"},{"epoch",std::to_string(shared.runtime.current_epoch().raw())},{"authority",std::to_string(shared.runtime.current_authority().raw())}});
-        sock.send_frame(ack);
-        break;
-      }
-      case MessageType::REGISTER: {
-        WorkerId w((std::uint64_t)u(f,"worker_id",1));
-        WorkerBootId b((std::uint64_t)u(f,"worker_boot",1));
-        SourceId s((std::uint64_t)u(f,"source_id",1));
-        SourceBootId sb((std::uint64_t)u(f,"source_boot",1));
-        try {
-          RegistrationPermit permit = shared.runtime.issue_registration_permit(w, b, s, sb);
-          EngineIncarnation inc;
-          inc.engine_id = EngineId(1);
-          inc.engine_generation = EngineGeneration(1);
-          inc.config_generation = EngineConfigGeneration(1);
-          inc.worker_id = w; inc.worker_boot = b; inc.source_id = s; inc.source_boot = sb;
-          inc.process.pid = (std::uint32_t)u(f,"pid",0); inc.process.label = get(f,"label","worker");
-          inc.backend_id = BackendId(1); inc.backend_generation = BackendGeneration(1);
-          EngineIncarnation registered = shared.runtime.register_incarnation(inc, permit);
-          inc_id = registered.incarnation_id;
-          auto router = std::make_shared<WorkerRouter>(sid, w, b, registered.incarnation_id, registered.engine_id);
-          { std::lock_guard<std::mutex> lk(shared.mtx); shared.session_inc[sid] = inc_id; shared.session_owner[sid] = get(f,"label","worker"); shared.worker_router[inc_id] = router; shared.boot_to_inc[{w.raw(), b.raw()}] = inc_id; }
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-          ack.payload = make_payload({{"ok","true"},{"incarnation_id",std::to_string(registered.incarnation_id.raw())},{"incarnation_generation",std::to_string(registered.incarnation_generation.raw())},{"readiness_gen",std::to_string(registered.readiness_generation.raw())},{"epoch",std::to_string(shared.runtime.current_epoch().raw())},{"authority",std::to_string(shared.runtime.current_authority().raw())}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) {
-          ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack);
-        }
-        break;
-      }
-      case MessageType::PUBLISH_COMPONENT: {
-        try {
-          EngineIncarnationId target = inc_id;  // this session's registered incarnation
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
-          ComponentEvidence ev;
-          ev.incarnation_id = target;
-          ev.engine_id = EngineId(1); ev.engine_generation = EngineGeneration(1);
-          ev.category = (ComponentCategory)(int)u(f,"category",0);
-          ev.state = (ComponentState)(int)u(f,"state",0);
-          ev.subject = get(f,"subject","");
-          ev.namespace_ = get(f,"ns","er");
-          ev.provenance = (Provenance)(int)u(f,"provenance",0);
-          ev.detail = get(f,"detail","");
-          ev.model_generation = ModelGeneration((std::uint64_t)u(f,"model_gen",1));
-          ev.kv_capacity_generation = KvCapacityGeneration((std::uint64_t)u(f,"kv_gen",1));
-          ev.kernel_generation = KernelGeneration((std::uint64_t)u(f,"kernel_gen",1));
-          ev.graph_generation = GraphGeneration((std::uint64_t)u(f,"graph_gen",1));
-          ev.compatibility = CompatibilityKey::with_namespace(get(f,"compat","ref/v1"));
-          ev.size_bytes = u(f,"size_bytes",0);
-          ev.elapsed_ns = u(f,"elapsed_ns",0);
-          ev.coordinator_epoch = shared.runtime.current_epoch();
-          ComponentEvidence pub = shared.runtime.publish_component(ev);
-          ProtocolMessage ack; ack.type = MessageType::PREPARE_RESULT;
-          ack.payload = make_payload({{"ok","true"},{"evidence_id",std::to_string(pub.evidence_id.raw())}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::PREPARE: {
-        try {
-          PreparationPlan plan = shared.runtime.create_preparation_plan(inc_id, ReadinessProfileId(1), DesiredResidency::WARM);
-          PreparationAttempt a = shared.runtime.begin_preparation(plan);
-          for (std::size_t i = 0; i < plan.steps.size() + 1; ++i) a = shared.runtime.step_preparation(a.attempt_id);
-          PreparationAttempt done = shared.runtime.complete_preparation(a.attempt_id);
-          ProtocolMessage ack; ack.type = MessageType::PREPARE_RESULT;
-          ack.payload = make_payload({{"ok","true"},{"preparation",std::string(to_string(done.state))}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::QUERY_READINESS: {
-        try {
-          EngineIncarnationId target = inc_id;
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
-          ReadinessResult rr = shared.runtime.evaluate_readiness(target, ReadinessProfileId(1));
-          ProtocolMessage ack; ack.type = MessageType::PREPARE_RESULT;
-          std::string miss=[&]{std::string x; for (const auto& m : rr.missing){if(!x.empty())x+=",";x+=m;} for (const auto& i : rr.incompatible){if(!x.empty())x+=",";x+=i;} return x;}(); ack.payload = make_payload({{"outcome",std::string(to_string(rr.outcome))},{"missing",miss}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::ACTIVATE: {
-        try {
-          EngineIncarnationId target = inc_id;
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
-          ActivationRequest req;
-          req.incarnation_id = target; req.incarnation_generation = EngineIncarnationGeneration(1);
-          req.engine_id = EngineId(1); req.engine_generation = EngineGeneration(1);
-          req.profile_id = ReadinessProfileId(1); req.profile_generation = ReadinessProfileGeneration(1);
-          std::uint64_t rgen = u(f,"readiness_gen",0);
-          req.readiness_generation = (rgen != 0) ? ReadinessGeneration(rgen) : shared.runtime.current_readiness_generation(target);
-          req.standby_generation = StandbyGeneration(1);
-          req.caller_authority = shared.runtime.current_authority();
-          req.slot_id = EngineSlotId((std::uint64_t)u(f,"slot_id",1));
-          req.caller = get(f,"caller","controller");
-          ActivationRecord rec = shared.runtime.activate(req);
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-          ack.payload = make_payload({{"ok","true"},{"activation_id",std::to_string(rec.activation_id.raw())},{"state",std::string(to_string(rec.state))}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::ACQUIRE_USE: {
-        try {
-          EngineIncarnationId target = inc_id;
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
-          ServingUseToken tok;
-          tok.incarnation_id = target; tok.incarnation_generation = EngineIncarnationGeneration(1);
-          tok.engine_id = EngineId(1); tok.engine_generation = EngineGeneration(1);
-          tok.profile_id = ReadinessProfileId(1);
-          tok.readiness_generation = ReadinessGeneration((std::uint64_t)u(f,"readiness_gen",1));
-          tok.activation_generation = ActivationGeneration((std::uint64_t)u(f,"activation_gen",1));
-          tok.execution_id = ExecutionId((std::uint64_t)u(f,"execution_id",1));
-          tok.workload_id = WorkloadId((std::uint64_t)u(f,"workload_id",1));
-          ServingUseToken acquired = shared.runtime.acquire_serving_use(tok, get(f,"caller","controller"));
-          { std::lock_guard<std::mutex> lk(shared.mtx); shared.session_use[sid] = acquired.use_id; }
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-          ack.payload = make_payload({{"ok","true"},{"use_id",std::to_string(acquired.use_id.raw())}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::RELEASE_USE: {
-        try {
-          EngineIncarnationId target = inc_id;
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          // A drain fences admission, not completion: a use admitted before the
-          // drain is still released. Fenced (stale) incarnations stay rejected.
-          if (shared.runtime.incarnation_is_fenced(target)) throw_error(ErrorCode::FencedWorker, "fenced incarnation");
-          ServingUseToken tok;
-          tok.use_id = ServingUseId((std::uint64_t)u(f,"use_id",0));
-          tok.incarnation_id = target; tok.incarnation_generation = EngineIncarnationGeneration(1);
-          shared.runtime.release_serving_use(tok, WorkOutcome::COMPLETED, get(f,"detail","released"));
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK; ack.payload = make_payload({{"ok","true"}}); sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::DRAIN: {
-        EngineIncarnationId target = (u(f,"target_incarnation",0) != 0) ? EngineIncarnationId(u(f,"target_incarnation",0)) : inc_id;
-        if (u(f,"target_incarnation",0) != 0) {
-          route_drain(shared, sock, f, msg.epoch, msg.authority, target, u(f,"target_worker_boot",0));
-          break;
-        }
-        try { shared.runtime.request_drain(inc_id); ProtocolMessage ack; ack.type = MessageType::DRAIN_RESULT; ack.payload = make_payload({{"ok","true"}}); sock.send_frame(ack); }
-        catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::EXECUTE: {
-        EngineIncarnationId target = (u(f,"target_incarnation",0) != 0) ? EngineIncarnationId(u(f,"target_incarnation",0)) : inc_id;
-        if (u(f,"target_incarnation",0) != 0) {
-          route_execute(shared, sock, f, msg.epoch, msg.authority, target, u(f,"target_worker_boot",0));
-          break;
-        }
-        ProtocolMessage ack; ack.type = MessageType::ERROR;
-        ack.payload = make_payload({{"code",std::to_string((int)ErrorCode::InvalidArgument)},{"msg","execute requires a target_incarnation"}});
-        sock.send_frame(ack);
-        break;
-      }
-      case MessageType::REPLACE: {
-        try {
-          std::string action = get(f,"replacement_action","");
-          if (action == "begin") {
-            ReplacementPlan plan;
-            plan.engine_id = EngineId(1); plan.engine_generation = EngineGeneration(1);
-            plan.old_incarnation = EngineIncarnationId(u(f,"old_incarnation",0));
-            plan.old_incarnation_generation = EngineIncarnationGeneration(1);
-            plan.candidate_incarnation = EngineIncarnationId(u(f,"candidate_incarnation",0));
-            plan.candidate_incarnation_generation = EngineIncarnationGeneration(1);
-            plan.epoch = shared.runtime.current_epoch();
-            plan.authority = shared.runtime.current_authority();
-            plan.make_before_break = (u(f,"make_before_break",1) != 0);
-            ReplacementPlan ret = shared.runtime.begin_replacement(plan);
-            ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-            ack.payload = make_payload({{"ok","true"},{"replacement_id",std::to_string(ret.replacement_id.raw())},{"phase",to_string_phase(ret.phase)}});
-            sock.send_frame(ack);
-          } else if (action == "commit") {
-            ReplacementPlan ret = shared.runtime.commit_cutover(ReplacementId(u(f,"replacement_id",0)));
-            ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-            ack.payload = make_payload({{"ok","true"},{"phase",to_string_phase(ret.phase)}});
-            sock.send_frame(ack);
-          } else if (action == "retire") {
-            ReplacementPlan ret = shared.runtime.retire_old(ReplacementId(u(f,"replacement_id",0)));
-            ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-            ack.payload = make_payload({{"ok","true"},{"phase",to_string_phase(ret.phase)}});
-            sock.send_frame(ack);
-          } else {
-            throw_error(ErrorCode::InvalidArgument, "unknown replacement_action");
-          }
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::FENCE_WORKER: {
-        WorkerId w((std::uint64_t)u(f,"worker_id",1)); WorkerBootId b((std::uint64_t)u(f,"worker_boot",1));
-        try { shared.runtime.fence_worker(w, b, get(f,"reason","fenced")); ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK; ack.payload = make_payload({{"ok","true"}}); sock.send_frame(ack); }
-        catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::SAVE: {
-        std::string path = get(f,"path","er-state.bin");
-        try { std::string blob = shared.runtime.serialize(); FILE* fp = fopen(path.c_str(),"wb"); if (fp) { fwrite(blob.data(),1,blob.size(),fp); fclose(fp); } ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK; ack.payload = make_payload({{"ok","true"},{"bytes",std::to_string(blob.size())}}); sock.send_frame(ack); }
-        catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::EXECUTION_RESULT: {
-        try {
-          EngineIncarnationId target = inc_id;
-          if (u(f,"incarnation_id",0) != 0) target = EngineIncarnationId(u(f,"incarnation_id",0));
-          if (shared.runtime.incarnation_is_fenced(target) || shared.runtime.drain_state(target).admission_fenced) throw_error(ErrorCode::FencedWorker, "fenced/drained incarnation");
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK; ack.payload = make_payload({{"ok","true"}}); sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::COMMAND_READY: {
-        std::shared_ptr<WorkerRouter> router;
-        { std::lock_guard<std::mutex> lk(shared.mtx);
-          auto it = shared.session_inc.find(sid);
-          if (it != shared.session_inc.end()) { auto rit = shared.worker_router.find(it->second); if (rit != shared.worker_router.end()) router = rit->second; } }
-        if (!router) {
-          ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)ErrorCode::InvalidState)},{"msg","no worker router for this session"}}); sock.send_frame(ack);
-          break;
-        }
-        ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-        ack.payload = make_payload({{"ok","true"},{"command_ready","true"},{"incarnation_id",std::to_string(router->incarnation().raw())}});
-        sock.send_frame(ack);
-        std::printf("coordinator: session %llu worker command-ready (incarnation %llu)\n",
-                    (unsigned long long)sid, (unsigned long long)router->incarnation().raw());
-        fflush(stdout);
-        if (!router->adopt(std::move(sock))) break;
-        router->run(shared);
-        running = false;
-        break;
-      }
-      case MessageType::QUERY_DRAIN: {
-        try {
-          EngineIncarnationId target = (u(f,"incarnation_id",0) != 0) ? EngineIncarnationId(u(f,"incarnation_id",0)) : inc_id;
-          DrainState st = shared.runtime.drain_state(target);
-          ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK;
-          ack.payload = make_payload({{"ok","true"},{"drain_phase",to_string(st.phase)},{"active_use",std::to_string(st.active_use)},{"admission_fenced",st.admission_fenced?"1":"0"},{"backend_cleanup_ack",st.backend_cleanup_ack?"1":"0"},{"total_active_use",std::to_string(shared.runtime.active_use_count())}});
-          sock.send_frame(ack);
-        } catch (const DomainError& e) { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code",std::to_string((int)e.code())},{"msg",e.what()}}); sock.send_frame(ack); }
-        break;
-      }
-      case MessageType::SHUTDOWN: {
-        ProtocolMessage ack; ack.type = MessageType::REGISTER_ACK; ack.payload = make_payload({{"ok","true"}}); sock.send_frame(ack);
-        running = false;
-        break;
-      }
-      default: { ProtocolMessage ack; ack.type = MessageType::ERROR; ack.payload = make_payload({{"code","1"},{"msg","unhandled message"}}); sock.send_frame(ack); break; }
-    }
+ProtocolMessage Coordinator::drain(Session& s, const ProtocolMessage& m, const Fields& f) {
+  const EngineIncarnationId target(number(f, "target_incarnation", 0));
+  if (!target.is_valid()) {  // a worker drains itself
+    runtime_.request_drain(s.incarnation);
+    return answer(MessageType::DRAIN_RESULT, {{"ok", "true"}});
   }
-  { std::lock_guard<std::mutex> lk(shared.mtx);
-    shared.session_inc.erase(sid); shared.session_owner.erase(sid); shared.session_use.erase(sid);
-    auto it = shared.worker_router.find(inc_id);
-    if (it != shared.worker_router.end() && it->second->session_id() == sid) {
-      shared.boot_to_inc.erase({it->second->worker_id().raw(), it->second->worker_boot().raw()});
-      shared.worker_router.erase(it);
+  const std::uint64_t cmd_id = number(f, "cmd_id", 0);
+  Fields out{{"cmd_id", std::to_string(cmd_id)}};
+  const auto link = link_of(target, number(f, "target_worker_boot", 0));
+  runtime_.request_drain(target);  // admission ends now, before the command's turn
+  const auto phase = [&] { out["drain_phase"] = to_string(runtime_.drain_state(target).phase); };
+  WorkerLink::Turn turn(*link);
+  phase();
+  if (!turn) return refused(ErrorCode::ProcessLost, "worker is gone or has too many pending commands", out);
+  check_current(m.epoch, m.authority);
+  if (runtime_.drain_state(target).phase == DrainPhase::DRAINED) return accepted(out);
+  // The backend is cleaned up only when nothing uses it any more.
+  if (runtime_.drain_state(target).active_use != 0) return refused(ErrorCode::DrainInProgress, "admitted use is outstanding; drain again when it is released", out);
+  ProtocolMessage cmd;
+  cmd.type = MessageType::DRAIN;
+  cmd.epoch = static_cast<std::uint32_t>(runtime_.current_epoch().raw());
+  cmd.authority = static_cast<std::uint32_t>(runtime_.current_authority().raw());
+  cmd.payload = make_payload({{"cmd_id", std::to_string(cmd_id)}, {"marker", get(f, "marker", "")}});
+  const auto got = link->exchange(cmd, MessageType::DRAIN_RESULT, cmd_id);
+  if (!got) return refused(ErrorCode::ProcessLost, "worker ended during drain", out);
+  for (const auto& kv : *got) out.emplace(kv.first, kv.second);
+  if (get(*got, "ok", "0") != "1") return refused(ErrorCode::BackendError, "backend cleanup failed", out);
+  runtime_.acknowledge_backend_cleanup(target);
+  phase();
+  return answer(MessageType::REGISTER_ACK, out);
+}
+
+ProtocolMessage Coordinator::command_ready(Session& s) {
+  if (!s.incarnation.is_valid()) throw_error(ErrorCode::InvalidState, "no worker is registered on this connection");
+  require_admitting(s.incarnation);
+  return accepted({{"command_ready", "true"}, {"incarnation_id", std::to_string(s.incarnation.raw())}});
+}
+
+ProtocolMessage Coordinator::handle(Session& s, const ProtocolMessage& m, const Fields& f) {
+  check_current(m.epoch, m.authority);
+  switch (m.type) {
+    case MessageType::HELLO:
+      return accepted({{"epoch", std::to_string(runtime_.current_epoch().raw())}, {"authority", std::to_string(runtime_.current_authority().raw())}});
+    case MessageType::REGISTER: return register_worker(s, f);
+    case MessageType::PUBLISH_COMPONENT: return publish(s, f);
+    case MessageType::PREPARE: return prepare(s);
+    case MessageType::ACTIVATE: return activate(s, f);
+    case MessageType::ACQUIRE_USE: return acquire(s, f);
+    case MessageType::RELEASE_USE: return release(s, f);
+    case MessageType::REPLACE: return replace(f);
+    case MessageType::EXECUTE: return execute(m, f);
+    case MessageType::DRAIN: return drain(s, m, f);
+    case MessageType::COMMAND_READY: return command_ready(s);
+    case MessageType::QUERY_READINESS: {
+      const EngineIncarnationId target(number(f, "incarnation_id", s.incarnation.raw()));
+      require_admitting(target);
+      const ReadinessResult rr = runtime_.evaluate_readiness(target, ReadinessProfileId(1));
+      std::string missing;
+      for (const auto* list : {&rr.missing, &rr.incompatible}) for (const auto& x : *list) missing += (missing.empty() ? "" : ",") + x;
+      return answer(MessageType::PREPARE_RESULT, {{"outcome", to_string(rr.outcome)}, {"missing", missing}, {"readiness_gen", std::to_string(rr.readiness_generation.raw())}});
     }
+    case MessageType::EXECUTION_RESULT:
+      // A worker reports on the work of its own incarnation.
+      if (!s.incarnation.is_valid() || number(f, "incarnation_id", s.incarnation.raw()) != s.incarnation.raw())
+        throw_error(ErrorCode::NotPermitted, "execution results come from the worker itself");
+      if (runtime_.incarnation_is_fenced(s.incarnation)) throw_error(ErrorCode::FencedWorker, "fenced incarnation");
+      return accepted();
+    case MessageType::REVALIDATE:
+      if (!s.incarnation.is_valid()) throw_error(ErrorCode::InvalidState, "no worker is registered on this connection");
+      runtime_.revalidate(s.incarnation);
+      return accepted({{"readiness_gen", std::to_string(runtime_.current_readiness_generation(s.incarnation).raw())}});
+    case MessageType::QUERY_DRAIN: {
+      const EngineIncarnationId target(number(f, "incarnation_id", s.incarnation.raw()));
+      runtime_.current_readiness_generation(target);  // it must exist
+      const DrainState st = runtime_.drain_state(target);
+      return accepted({{"drain_phase", to_string(st.phase)}, {"active_use", std::to_string(st.active_use)}, {"admission_fenced", st.admission_fenced ? "1" : "0"},
+                       {"backend_cleanup_ack", st.backend_cleanup_ack ? "1" : "0"}, {"total_active_use", std::to_string(runtime_.active_use_count())}});
+    }
+    case MessageType::FENCE_WORKER: {
+      const WorkerId w(required(f, "worker_id"));
+      const WorkerBootId b(required(f, "worker_boot"));
+      runtime_.fence_worker(w, b, get(f, "reason", ""));
+      {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& [id, owner] : owners_) if (owner != &s && runtime_.incarnation_is_fenced(id)) owner->sock->interrupt();
+      }
+      save_if_configured();
+      return accepted();
+    }
+    case MessageType::SAVE: {
+      // The file is the coordinator's own; no client chooses another one.
+      if (state_path_.empty()) throw_error(ErrorCode::NotPermitted, "this coordinator has no state file");
+      if (get(f, "path", state_path_) != state_path_) throw_error(ErrorCode::NotPermitted, "state is saved to the coordinator's own file only");
+      save_if_configured();
+      return accepted();
+    }
+    case MessageType::SHUTDOWN:
+      save_if_configured();
+      return accepted();
+    default: throw_error(ErrorCode::NotSupported, "unhandled message");
   }
+  return refused(ErrorCode::NotSupported, "unhandled message");
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator: sessions
+// ---------------------------------------------------------------------------
+void Coordinator::run_session(Session& s) {
+  ProtocolMessage m;
+  while (!stopping_ && s.sock->recv_frame(m)) {
+    ProtocolMessage reply;
+    const Fields f = parse_payload(m.payload);
+    try {
+      reply = handle(s, m, f);
+    } catch (const DomainError& e) {
+      reply = refused(e.code(), e.what(), {{"cmd_id", get(f, "cmd_id", "0")}});
+    } catch (const std::exception& e) {
+      reply = refused(ErrorCode::Internal, e.what(), {{"cmd_id", get(f, "cmd_id", "0")}});
+    }
+    reply.epoch = m.epoch;
+    reply.authority = m.authority;
+    if (m.type == MessageType::COMMAND_READY && reply.type != MessageType::ERROR) {
+      const auto link = std::make_shared<WorkerLink>(s.sock, s.worker, s.boot, s.incarnation);
+      // The answer goes first; from then on the connection carries commands.
+      if (!s.sock->send_frame(reply)) break;
+      { std::lock_guard<std::mutex> lk(mtx_); links_[s.incarnation] = link; }
+      std::printf("WORKER_COMMAND_READY incarnation=%llu\n", static_cast<unsigned long long>(s.incarnation.raw()));
+      link->read_answers();
+      break;
+    }
+    const bool sent = s.sock->send_frame(reply);
+    if (m.type == MessageType::SHUTDOWN) { stopping_ = true; break; }
+    if (!sent) break;
+  }
+  end_session(s);
+}
+
+// What the connection held is given up: its uses with an unknown outcome, and a
+// worker's authority until it has come back and revalidated.
+void Coordinator::end_session(Session& s) {
+  for (const auto& kv : s.uses) {
+    try { runtime_.release_serving_use(kv.second, WorkOutcome::UNKNOWN, "the connection that acquired it ended"); } catch (const DomainError&) { /* closed by a fence */ }
+  }
+  std::lock_guard<std::mutex> lk(mtx_);
+  auto it = owners_.find(s.incarnation);
+  if (it == owners_.end() || it->second != &s) return;
+  owners_.erase(it);
+  links_.erase(s.incarnation);
+  if (stopping_) return;
+  try { runtime_.suspend(s.incarnation, "worker connection ended"); } catch (const DomainError& e) { std::printf("suspend failed: %s\n", e.what()); }
+}
+
+void Coordinator::save_if_configured() {
+  std::string error;
+  if (!state_path_.empty() && !save(error)) throw_error(ErrorCode::PersistenceRejected, "state could not be written: " + error);
 }
 
 }  // namespace engine_residency

@@ -23,5 +23,5 @@ int main() {
   inc.worker_id = w; inc.worker_boot = b;
   auto reg = rt.register_incarnation(inc, permit);
   std::printf("example: cold engine registered incarnation=%llu\n", (unsigned long long)reg.incarnation_id.raw());
-  return 0;
+  return reg.incarnation_id.is_valid() && reg.is_current ? 0 : 1;
 }

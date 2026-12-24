@@ -1,9 +1,8 @@
 #include "engine_residency/persistence.hpp"
 
-#include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -276,7 +275,6 @@ bool r_cost(Reader& r, CostComponent& c) {
   int x;
   R_STR(r, c.name); if (!r.u64(c.estimated_ns)) return false; if (!r.u64(c.measured_ns)) return false;
   if (!r_enum(r,x,(int)Provenance::UNKNOWN)) return false; c.provenance=(Provenance)x; if (!r.u64(c.bytes)) return false; R_STR(r, c.unit);
-  if (std::isnan((double)c.measured_ns) || std::isinf((double)c.measured_ns)) return false;
   return true;
 }
 
@@ -291,7 +289,10 @@ std::string serialize_persistent_state(const PersistentState& state) {
   w.u32((std::uint32_t)state.evidence.size()); for (const auto& e : state.evidence) w_evid(w,e);
   w.u32((std::uint32_t)state.replacements.size()); for (const auto& p : state.replacements) w_repl(w,p);
   w.u32((std::uint32_t)state.cost_history.size()); for (const auto& c : state.cost_history) w_cost(w,c);
+  w.u64(state.id_high_water);
+  w.u32((std::uint32_t)state.fenced.size()); for (const auto& f : state.fenced) { w_id(w, f.first); w_id(w, f.second); }
   const std::string& body = w.bytes();
+  if (body.size() + 8 > kMaxSerializedBytes) throw DomainError(ErrorCode::BoundsExceeded, "state is too large to be loaded again");
   std::uint64_t chk = fnv1a((const std::uint8_t*)body.data(), body.size());
   std::string out = body;
   for (int i = 0; i < 8; ++i) out.push_back((char)((chk >> (8*i)) & 0xFF));
@@ -308,7 +309,7 @@ bool deserialize_persistent_state(const std::string& blob, PersistentState& out,
   Reader r((const std::uint8_t*)body.data(), body.size());
   auto bad = [&](const char* m) { error = m; return false; };
   std::uint32_t magic; if (!r.u32(magic) || magic != kPersistenceMagic) { error = "bad magic"; return false; }
-  std::uint32_t version; if (!r.u32(version) || version != kPersistenceVersion) { error = "unsupported version"; return false; }
+  std::uint32_t version; if (!r.u32(version) || version < 2 || version > kPersistenceVersion) { error = "unsupported version"; return false; }
   PersistentState s; s.version = version;
   if (!r.u64(s.coordinator_epoch)) return bad("reading epoch");
   if (!r.u64(s.authority_generation)) return bad("reading authority");
@@ -320,8 +321,34 @@ bool deserialize_persistent_state(const std::string& blob, PersistentState& out,
   if (!r.u32(n) || n > kMaxCount) return bad("evidence count"); for (std::uint32_t i=0;i<n;++i){ ComponentEvidence e; if(!r_evid(r,e)) return bad("evidence record"); s.evidence.push_back(std::move(e)); }
   if (!r.u32(n) || n > kMaxCount) return bad("replacement count"); for (std::uint32_t i=0;i<n;++i){ ReplacementPlan p; if(!r_repl(r,p)) return bad("replacement record"); s.replacements.push_back(std::move(p)); }
   if (!r.u32(n) || n > kMaxCount) return bad("cost count"); for (std::uint32_t i=0;i<n;++i){ CostComponent c; if(!r_cost(r,c)) return bad("cost record"); s.cost_history.push_back(std::move(c)); }
+  if (version >= 3) {
+    if (!r.u64(s.id_high_water)) return bad("reading id high water");
+    if (!r.u32(n) || n > kMaxCount) return bad("fence count");
+    for (std::uint32_t i = 0; i < n; ++i) {
+      WorkerId fw; WorkerBootId fb;
+      if (!r_id(r, fw) || !r_id(r, fb) || !fw.is_valid() || !fb.is_valid()) return bad("fence record");
+      s.fenced.emplace_back(fw, fb);
+    }
+  }
   // Integrity: no trailing garbage (all bytes consumed).
   if (r.pos() != r.size()) return bad("trailing garbage");
+  // Every identity exists once, and every reference names something stored.
+  std::set<std::uint64_t> engines, profiles, incarnations, evidence, replacements;
+  for (const auto& e : s.engines) if (!e.engine_id.is_valid() || !engines.insert(e.engine_id.raw()).second) return bad("engine identity");
+  for (const auto& p : s.profiles) {
+    if (!p.profile_id.is_valid() || !profiles.insert(p.profile_id.raw()).second) return bad("profile identity");
+    if (engines.count(p.engine_id.raw()) == 0) return bad("profile of an unknown engine");
+  }
+  for (const auto& i : s.incarnations) {
+    if (!i.incarnation_id.is_valid() || !incarnations.insert(i.incarnation_id.raw()).second) return bad("incarnation identity");
+    if (engines.count(i.engine_id.raw()) == 0) return bad("incarnation of an unknown engine");
+  }
+  for (const auto& e : s.evidence) {
+    // Version 2 could issue evidence ids again after a second restart.
+    if (!e.evidence_id.is_valid() || (!evidence.insert(e.evidence_id.raw()).second && version >= 3)) return bad("evidence identity");
+    if (incarnations.count(e.incarnation_id.raw()) == 0) return bad("evidence of an unknown incarnation");
+  }
+  for (const auto& p : s.replacements) if (!p.replacement_id.is_valid() || !replacements.insert(p.replacement_id.raw()).second) return bad("replacement identity");
   out = std::move(s);
   return true;
 }

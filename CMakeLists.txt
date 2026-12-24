@@ -36,8 +36,8 @@ endif()
 
 if(ER_ENABLE_ASAN)
   if(MSVC)
-    add_compile_options(/fsanitize=address)
-    add_link_options(/fsanitize=address)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address> $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+    add_link_options(/fsanitize=address /DEBUG /INCREMENTAL:NO)
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=address)
@@ -47,6 +47,8 @@ endif()
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(CTest)
+
+find_package(Threads REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Core library
@@ -74,6 +76,7 @@ target_include_directories(er_core PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_include_directories(er_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(er_core PUBLIC cxx_std_20)
+target_link_libraries(er_core PUBLIC Threads::Threads)
 # The installed target name is EngineResidency::EngineResidency.
 set_target_properties(er_core PROPERTIES EXPORT_NAME EngineResidency)
 
@@ -87,13 +90,14 @@ if(ER_BUILD_TRANSPORT)
     src/protocol/net.cpp
     src/coordinator/coordinator.cpp
     src/coordinator/session.cpp
+    src/state_file.cpp
   )
   target_include_directories(er_transport PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
   target_compile_features(er_transport PUBLIC cxx_std_20)
   target_include_directories(er_transport PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(er_transport PUBLIC er_core ws2_32)
+  target_link_libraries(er_transport PUBLIC er_core ws2_32 Threads::Threads)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -128,12 +132,14 @@ if(ER_BUILD_TRANSPORT)
   target_include_directories(er_coordinator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(er_coordinator PRIVATE er_transport er_core)
   add_executable(er_worker src/tools/worker_main.cpp)
+  target_include_directories(er_worker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(er_worker PRIVATE er_transport er_core)
   if(ER_BUILD_CUDA)
     target_link_libraries(er_worker PRIVATE er_cuda)
     target_compile_definitions(er_worker PRIVATE ER_HAS_CUDA=1)
   endif()
   add_executable(er_controller src/tools/controller_main.cpp)
+  target_include_directories(er_controller PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(er_controller PRIVATE er_transport er_core)
   if(ER_BUILD_CUDA)
     target_link_libraries(er_controller PRIVATE er_cuda)

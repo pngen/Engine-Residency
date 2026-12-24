@@ -1,6 +1,8 @@
 #ifndef ENGINE_RESIDENCY_NET_HPP
 #define ENGINE_RESIDENCY_NET_HPP
 
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include "engine_residency/protocol.hpp"
 
@@ -29,11 +31,14 @@ class TcpSocket {
   // Reads one frame, handling partial buffered reads. Returns false on EOF/error.
   bool recv_frame(ProtocolMessage& m);
   void close();
+  // Makes a thread that waits on this socket return; the socket stays open.
+  void interrupt();
   bool is_open() const;
   bool flush();
 
  private:
   friend class TcpListener;
+  std::mutex write_mtx_;   // one complete frame at a time
   void* sock_{nullptr};  // SOCKET as void* to keep header WinSock-free.
   std::string rxbuf_;
 };
@@ -44,6 +49,7 @@ class TcpListener {
  public:
   TcpListener() = default;
   ~TcpListener();
+  // Port 0 takes a free one; port() tells which. A port serves one listener.
   bool listen(std::uint16_t port);
   // Blocks for a new connection; returns the accepted socket (ownership) via out.
   bool accept(TcpSocket& out);

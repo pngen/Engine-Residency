@@ -17,6 +17,7 @@ int main() {
     tok.readiness_generation = reg.readiness_generation;
     rt.acquire_serving_use(tok, "example");
     std::printf("example: serving use acquired (unexpected)\n");
+    return 1;
   } catch (const engine_residency::DomainError& e) {
     std::printf("example: serving use correctly fenced: %s\n", e.what());
   }

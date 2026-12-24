@@ -18,14 +18,15 @@ namespace engine_residency {
 namespace detail {
 
 // ---- readiness ------------------------------------------------------------
-// The best (most recent, fresh, non-invalidated) evidence for a category and,
-// if non-empty, exact subject. Returns nullptr if none is usable.
+// The most recently published evidence for a category, exact subject (if
+// non-empty) and profile. Returns nullptr if there is none.
 const ComponentEvidence* best_evidence(
     const std::vector<ComponentEvidence>& evidence,
     DurationNs now_ns,
     ComponentCategory category,
     const std::string& subject,
-    const std::string& evidence_namespace);
+    const std::string& evidence_namespace,
+    ReadinessProfileId profile);
 
 // Deterministic readiness evaluation for one (incarnation, profile) against an
 // evidence set, using the engine definition for generation/compat cross-checks.

@@ -9,5 +9,5 @@ int main() {
   comp.push_back(c);
   auto cost = rt.aggregate_recovery_cost(comp, engine_residency::RecoveryAction::WARM_COLD, "SEQUENTIAL");
   std::printf("example: recovery cost total=%llu ns provenance=%s\n", (unsigned long long)cost.total_ns, engine_residency::to_string(cost.provenance));
-  return 0;
+  return cost.total_ns == 3000000 && cost.provenance == engine_residency::Provenance::ESTIMATED ? 0 : 1;
 }

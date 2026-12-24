@@ -38,5 +38,5 @@ int main() {
   prof.requirements.push_back(req);
   rt.define_profile(prof);
   std::printf("example: profile defined\n");
-  return 0;
+  return rt.profiles().size() == 1 ? 0 : 1;
 }

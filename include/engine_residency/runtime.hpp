@@ -71,7 +71,12 @@ class EngineResidency {
   void mark_running(EngineIncarnationId incarnation_id);
   // After a coordinator restart, re-authorizes a survivor that has re-verified its
   // current physical bindings under the current epoch.
+  // It must satisfy one of its engine's profiles with evidence published since. It
+  // becomes current unless another live incarnation already is.
   void revalidate(EngineIncarnationId incarnation_id);
+  // The worker's connection is gone: the incarnation obtains no new serving
+  // authorization until it has revalidated. Admitted uses stay open.
+  void suspend(EngineIncarnationId incarnation_id, const std::string& reason);
   // Marks an incarnation (and all worker boots) fenced. Old traffic remains
   // rejected.
   void fence_worker(WorkerId worker_id, WorkerBootId worker_boot, const std::string& reason);

@@ -9,7 +9,9 @@ namespace detail {
 
 std::string make_payload(const std::map<std::string, std::string>& fields) {
   std::string out;
-  for (const auto& kv : fields) { out += kv.first; out += "="; out += kv.second; out += "\n"; }
+  // A line is a field: a line break within a value would add fields of its own.
+  const auto line = [](std::string v) { for (char& c : v) if (c == '\n' || c == '\r') c = ' '; return v; };
+  for (const auto& kv : fields) { out += line(kv.first); out += "="; out += line(kv.second); out += "\n"; }
   return out;
 }
 
